@@ -4,15 +4,18 @@ import { getVacancy, saveVacancy, deleteVacancy } from '../../api/transfers';
 import useOrgScope from '../../hooks/useOrgScope';
 import OrgNodePicker from '../../components/OrgNodePicker';
 import { errMsg } from './TransferBits';
+import useTransferAccess from '../../hooks/useTransferAccess';
 
 export default function TransferVacancy() {
   const { data: scope } = useOrgScope();
+  const access = useTransferAccess();
+  const va = access?.vacancy;
   const [nodeId, setNodeId] = useState(null);
   const [data, setData] = useState(null);
   const [add, setAdd] = useState({ designationId: '', sanctioned: '' });
 
   const load = (id) => getVacancy(id).then(setData).catch((e) => { setData(null); Swal.fire('Unable to load', errMsg(e), 'error'); });
-  useEffect(() => { if (nodeId) load(nodeId); else setData(null); }, [nodeId]);
+  useEffect(() => { if (nodeId && va?.view) load(nodeId); else setData(null); }, [nodeId, va?.view]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function save(designationId, sanctioned) {
     try { await saveVacancy({ nodeId, designationId: Number(designationId), sanctioned: Number(sanctioned) }); setAdd({ designationId: '', sanctioned: '' }); load(nodeId); }
@@ -20,7 +23,8 @@ export default function TransferVacancy() {
   }
   async function remove(designationId) { try { await deleteVacancy(nodeId, designationId); load(nodeId); } catch (e) { Swal.fire('Unable to remove', errMsg(e), 'error'); } }
 
-  if (!scope) return <div className="p-4 text-center"><span className="spinner-border spinner-border-sm" /></div>;
+  if (!scope || !va) return <div className="p-4 text-center"><span className="spinner-border spinner-border-sm" /></div>;
+  if (!va.view) return <div className="alert alert-warning m-3">You do not have permission to view sanctioned strength and vacancy.</div>;
 
   return (
     <div className="container-fluid py-3" style={{ maxWidth: 900 }}>
@@ -37,16 +41,17 @@ export default function TransferVacancy() {
                 {data.rows.map((r) => (
                   <tr key={r.designationId}>
                     <td>{r.designation}</td>
-                    <td><input type="number" min="0" className="form-control form-control-sm" defaultValue={r.sanctioned ?? ''} onBlur={(e) => e.target.value !== String(r.sanctioned ?? '') && e.target.value !== '' && save(r.designationId, e.target.value)} /></td>
+                    <td><input type="number" min="0" className="form-control form-control-sm" disabled={r.sanctioned == null ? !va.add : !va.edit} defaultValue={r.sanctioned ?? ''} onBlur={(e) => e.target.value !== String(r.sanctioned ?? '') && e.target.value !== '' && save(r.designationId, e.target.value)} /></td>
                     <td>{r.working}</td><td>{r.incoming}</td>
                     <td>{r.vacancy == null ? <span className="text-muted">not set</span> : <span className={`badge ${r.vacancy > 0 ? 'text-bg-success' : 'text-bg-danger'}`}>{r.vacancy}</span>}</td>
-                    <td className="text-end">{r.sanctioned != null && <button className="btn btn-sm btn-outline-danger" onClick={() => remove(r.designationId)}><i className="bi bi-x" /></button>}</td>
+                    <td className="text-end">{r.sanctioned != null && va.delete && <button className="btn btn-sm btn-outline-danger" onClick={() => remove(r.designationId)}><i className="bi bi-x" /></button>}</td>
                   </tr>
                 ))}
                 {data.rows.length === 0 && <tr><td colSpan={6} className="text-center text-muted py-3">No designation recorded for this node yet.</td></tr>}
               </tbody>
             </table>
           </div>
+          {va.add && (
           <div className="card-footer row g-2 align-items-end">
             <div className="col-md-5">
               <label className="form-label small mb-1">Add a designation</label>
@@ -57,6 +62,7 @@ export default function TransferVacancy() {
             <div className="col-md-3"><label className="form-label small mb-1">Sanctioned</label><input type="number" min="0" className="form-control form-control-sm" value={add.sanctioned} onChange={(e) => setAdd({ ...add, sanctioned: e.target.value })} /></div>
             <div className="col-md-2"><button className="btn btn-primary btn-sm w-100" disabled={!add.designationId || add.sanctioned === ''} onClick={() => save(add.designationId, add.sanctioned)}>Add</button></div>
           </div>
+          )}
         </div>
       )}
     </div>

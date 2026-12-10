@@ -1,17 +1,17 @@
 {
   "format": 1,
   "restore": {
-    "C:\\xampp\\htdocs\\proj\\hhrms\\hrms\\filestorageserver\\FileStorageServer.csproj": {}
+    "C:\\xampp\\htdocs\\proj\\hrms\\filestorageserver\\FileStorageServer.csproj": {}
   },
   "projects": {
-    "C:\\xampp\\htdocs\\proj\\hhrms\\hrms\\filestorageserver\\FileStorageServer.csproj": {
+    "C:\\xampp\\htdocs\\proj\\hrms\\filestorageserver\\FileStorageServer.csproj": {
       "version": "1.0.0",
       "restore": {
-        "projectUniqueName": "C:\\xampp\\htdocs\\proj\\hhrms\\hrms\\filestorageserver\\FileStorageServer.csproj",
+        "projectUniqueName": "C:\\xampp\\htdocs\\proj\\hrms\\filestorageserver\\FileStorageServer.csproj",
         "projectName": "FileStorageServer",
-        "projectPath": "C:\\xampp\\htdocs\\proj\\hhrms\\hrms\\filestorageserver\\FileStorageServer.csproj",
+        "projectPath": "C:\\xampp\\htdocs\\proj\\hrms\\filestorageserver\\FileStorageServer.csproj",
         "packagesPath": "C:\\Users\\otpl-\\.nuget\\packages\\",
-        "outputPath": "C:\\xampp\\htdocs\\proj\\hhrms\\hrms\\filestorageserver\\obj\\",
+        "outputPath": "C:\\xampp\\htdocs\\proj\\hrms\\filestorageserver\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
           "C:\\Users\\otpl-\\AppData\\Roaming\\NuGet\\NuGet.Config"

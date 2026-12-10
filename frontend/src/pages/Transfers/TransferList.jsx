@@ -3,15 +3,19 @@ import { Link, useSearchParams } from "react-router-dom";
 import Swal from "sweetalert2";
 import api from "../../api/axios";
 import { errMsg, fmtDate, fmtDateTime, StatusBadge } from "./TransferBits";
-import { Modal, Pager, T, cleanupDocs, uploadOne } from "./TransferUi";
+import { DOC_ACCEPT, Modal, Pager, T, cleanupDocs, uploadOne } from "./TransferUi";
+import useTransferAccess from "../../hooks/useTransferAccess";
 
 // Edit to match the status keys your backend uses.
 const STATUSES = ["SUBMITTED", "PENDING", "APPROVED", "REJECTED", "RETURNED", "WITHDRAWN", "ORDERED", "RELIEVED", "COMPLETED"];
 const PAGE_SIZE = 20;
 
 export default function TransferList() {
+  const access = useTransferAccess();
   const [sp, setSp] = useSearchParams();
-  const view = ["inbox", "mine", "all"].includes(sp.get("view")) ? sp.get("view") : "inbox";
+  // the employee login only has its own requests; a management login also has the inbox and everything inside its data flow
+  const allowedViews = access?.isEmployee ? ["mine"] : ["inbox", "mine", "all"];
+  const view = allowedViews.includes(sp.get("view")) ? sp.get("view") : allowedViews[0];
   const [status, setStatus] = useState("");
   const [typeKey, setTypeKey] = useState("");
   const [search, setSearch] = useState("");
@@ -46,8 +50,8 @@ export default function TransferList() {
   }, [view, status, typeKey, applied, page]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (access?.list?.view) load();
+  }, [load, access?.list?.view]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const setView = (v) => {
     setSp({ view: v });
@@ -61,7 +65,10 @@ export default function TransferList() {
     });
   const items = data.items || [];
   const allOn = items.length > 0 && items.every((i) => sel.has(i.id));
-  const canBulk = view !== "mine";
+  const canBulk = view !== "mine" && !!access?.list?.edit;   // Edit on the Transfer List menu = may issue orders
+
+  if (!access) return <div className="p-4 text-center"><div className="spinner-border" /></div>;
+  if (!access.list.view) return <div className="alert alert-warning m-3">You do not have permission to view transfer requests.</div>;
 
   return (
     <div className="container-fluid py-3">
@@ -76,18 +83,20 @@ export default function TransferList() {
               <i className="bi bi-file-earmark-text" /> Bulk order ({sel.size})
             </button>
           )}
-          <Link to="/transfers/new" className="btn btn-primary btn-sm">
-            <i className="bi bi-plus-lg" /> New request
-          </Link>
+          {access.apply.view && access.canApply && (
+            <Link to="/transfers/new" className="btn btn-primary btn-sm">
+              <i className="bi bi-plus-lg" /> New request
+            </Link>
+          )}
         </div>
       </div>
 
       <ul className="nav nav-tabs mb-3">
         {[
           ["inbox", "Inbox"],
-          ["mine", "My requests"],
+          ["mine", access?.isEmployee ? "My requests" : "Raised by me"],
           ["all", "All"],
-        ].map(([k, label]) => (
+        ].filter(([k]) => allowedViews.includes(k)).map(([k, label]) => (
           <li className="nav-item" key={k}>
             <button className={`nav-link ${view === k ? "active" : ""}`} onClick={() => setView(k)}>
               {label}
@@ -198,13 +207,14 @@ export default function TransferList() {
                     <td className="small">
                       {r.fromName} <i className="bi bi-arrow-right mx-1" /> {r.toName || "—"}
                     </td>
-                    <td>{fmtDate(r.requestedDate)}</td>
+                    <td className="small">{fmtDateTime(r.requestedDate)}</td>
                     <td>
                       {r.rankNo != null ? `#${r.rankNo}` : ""}
                       {r.selStatus && <div className="small text-muted">{r.selStatus}</div>}
                     </td>
                     <td>
                       <StatusBadge status={r.status} />
+                      {r.myAction && <div className="small text-primary mt-1"><i className="bi bi-arrow-right-circle me-1" />{r.myAction}</div>}
                     </td>
                     <td className="small">{fmtDateTime(r.createdAt)}</td>
                   </tr>
@@ -289,7 +299,7 @@ function BulkOrder({ ids, onClose, onDone }) {
       </div>
       <div className="mb-1">
         <label className="form-label">Order copy (optional)</label>
-        <input type="file" className="form-control" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+        <input type="file" className="form-control" accept={DOC_ACCEPT} onChange={(e) => setFile(e.target.files?.[0] || null)} />
       </div>
       <div className="form-text">Only requests that are ready for an order will be accepted by the server.</div>
     </Modal>

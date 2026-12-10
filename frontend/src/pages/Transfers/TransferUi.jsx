@@ -1,9 +1,23 @@
 import { useEffect, useState } from "react";
+import Swal from "sweetalert2";
 import api from "../../api/axios";
-import { uploadFile, deleteFile } from "../../api/files";
+import { deleteFile, uploadFile } from "../../api/files";
 
 // If your axios baseURL does NOT already end in /api, change this to "/api/transfers".
 export const T = "/transfers";
+
+// Transfer documents: images and PDF only, up to 10 MB (the server checks again, including the file content)
+export const DOC_EXT = ["pdf", "jpg", "jpeg", "png", "gif", "webp"];
+export const DOC_ACCEPT = DOC_EXT.map((e) => `.${e}`).join(",");
+export const DOC_RULE = "Only PDF and image files (pdf, jpg, jpeg, png, gif, webp) up to 10 MB are allowed.";
+export function fileProblem(file) {
+  if (!file) return "";
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  if (!DOC_EXT.includes(ext)) return DOC_RULE;
+  if (file.size === 0) return "The file is empty.";
+  if (file.size > 10 * 1024 * 1024) return "The file is larger than 10 MB.";
+  return "";
+}
 
 export const nm = (x) =>
   x == null
@@ -78,19 +92,54 @@ export function Pager({ page, pageSize, total, onPage }) {
 
 /* ---------- files: uploaded only on submit ---------- */
 
+// Same pattern as the employee create page: the browser uploads straight to the file API, only when the request / action is
+// SUBMITTED. Transfer documents go to the PRIVATE store, folder transfer_docs/<current year>. The backend validates the file
+// (images and PDF only, real content), the folder and the permission before it reaches the file server.
+export const transferFolder = () => `transfer_docs/${new Date().getFullYear()}`;
+
 export async function uploadOne(file) {
-  const r = await uploadFile(file);
-  const d = r?.data ?? r;
+  const bad = fileProblem(file);
+  if (bad) throw new Error(bad);
+  const res = await uploadFile(file, { type: 'secure', category: transferFolder() });
+  return { fileId: res.fileId, fileName: res.originalFileName || file.name };
+}
+
+// Files uploaded while a submit has not been saved yet are kept so a retry does not upload them again,
+// and are removed from the file server when the page is left or the selection changes (like the employee create page).
+export function createUploadCache() {
+  const map = new Map(); // File -> { fileId, fileName }
+  let total = 0;
+  let n = 0;
+  let report = null;
   return {
-    fileId: d?.fileId ?? d?.id ?? d?.file_id,
-    fileName: d?.fileName ?? d?.name ?? d?.file_name ?? file.name,
+    onProgress(fn) { report = fn; },
+    begin(count) { total = count; n = 0; },
+    async upload(file) {
+      n += 1;
+      if (map.has(file)) return map.get(file);
+      report?.({ current: n, total, name: file.name });
+      const u = await uploadOne(file);
+      map.set(file, u);
+      return u;
+    },
+    async keepOnly(files) {
+      for (const [f, u] of [...map.entries()]) {
+        if (!files.includes(f)) { deleteFile('secure', u.fileId).catch(() => {}); map.delete(f); }
+      }
+    },
+    clear() { map.clear(); },   // after a successful save: the files stay on the file server
+    async cleanup() {
+      const all = [...map.values()];
+      map.clear();
+      for (const u of all) { try { await deleteFile('secure', u.fileId); } catch { /* ignore */ } }
+    },
   };
 }
 
 export async function cleanupDocs(ids) {
   for (const id of ids || []) {
     try {
-      await deleteFile(id);
+      await deleteFile('secure', id);   // the file API is deleteFile(type, fileId): a failed submit removes the files it had just uploaded
     } catch {
       /* ignore */
     }
@@ -98,21 +147,21 @@ export async function cleanupDocs(ids) {
 }
 
 // docs: [{label, file?, fileId?, fileName?}]  ->  { docs:[{label,fileId,fileName}], fresh:[fileId] }
-export async function uploadDocs(docs) {
+export async function uploadDocs(docs, cache = null) {
   const out = [];
   const fresh = [];
   try {
     for (const d of docs || []) {
       if (d.file) {
-        const u = await uploadOne(d.file);
-        fresh.push(u.fileId);
+        const u = cache ? await cache.upload(d.file) : await uploadOne(d.file);
+        if (!cache) fresh.push(u.fileId);
         out.push({ label: d.label, fileId: u.fileId, fileName: u.fileName });
       } else if (d.label || d.fileId) {
         out.push({ label: d.label, fileId: d.fileId || null, fileName: d.fileName || null });
       }
     }
   } catch (e) {
-    await cleanupDocs(fresh);
+    if (!cache) await cleanupDocs(fresh);
     throw e;
   }
   return { docs: out, fresh };
@@ -136,7 +185,13 @@ export function DocPicker({ docs, setDocs }) {
             <input
               type="file"
               className="form-control form-control-sm"
-              onChange={(e) => set(i, { file: e.target.files?.[0] || null })}
+              accept={DOC_ACCEPT}
+              onChange={(e) => {
+                const f = e.target.files?.[0] || null;
+                const bad = fileProblem(f);
+                if (bad) { Swal.fire({ icon: "warning", title: "File not allowed", text: bad }); e.target.value = ""; return; }
+                set(i, { file: f });
+              }}
             />
           </div>
           <div className="col-md-1">

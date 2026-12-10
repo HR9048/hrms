@@ -5,8 +5,11 @@ import { getWindowOptions, listWindows, getWindow, saveWindow, deleteWindow, win
 import useOrgScope from '../../hooks/useOrgScope';
 import OrgNodeSelect from '../../components/OrgNodeSelect';
 import { errMsg, fmtDateTime, StatusBadge } from './TransferBits';
+import useTransferAccess from '../../hooks/useTransferAccess';
+import TransferFormBuilder from './TransferFormBuilder';
+import { Modal } from './TransferUi';
 
-const blank = { name: '', typeKey: '', scopeNodeId: '', applyFrom: '', applyTo: '', objectionFrom: '', objectionTo: '', ordersFrom: '', effectiveOn: '', totalSeats: '', generalCategory: '', overflowToGeneral: true, quotas: [] };
+const blank = { name: '', typeKey: '', scopeNodeId: '', applyFrom: '', applyTo: '', objectionFrom: '', objectionTo: '', ordersFrom: '', effectiveOn: '', totalSeats: '', generalCategory: '', overflowToGeneral: true, quotas: [], formId: '' };
 
 function phase(w) {
   const now = new Date();
@@ -19,7 +22,7 @@ function phase(w) {
   return 'After applications';
 }
 
-function WindowForm({ initial, options, scope, onDone, onCancel }) {
+function WindowForm({ initial, options, scope, onDone, onCancel, onManageForms }) {
   const [f, setF] = useState(initial);
   const [saving, setSaving] = useState(false);
   const set = (k, v) => setF((p) => ({ ...p, [k]: v }));
@@ -30,7 +33,7 @@ function WindowForm({ initial, options, scope, onDone, onCancel }) {
     e.preventDefault();
     setSaving(true);
     try {
-      await saveWindow(initial.id, { ...f, scopeNodeId: f.scopeNodeId ? Number(f.scopeNodeId) : null, totalSeats: f.totalSeats === '' ? null : Number(f.totalSeats), objectionFrom: f.objectionFrom || null, objectionTo: f.objectionTo || null, ordersFrom: f.ordersFrom || null, effectiveOn: f.effectiveOn || null, generalCategory: f.generalCategory || null });
+      await saveWindow(initial.id, { ...f, scopeNodeId: f.scopeNodeId ? Number(f.scopeNodeId) : null, totalSeats: f.totalSeats === '' ? null : Number(f.totalSeats), objectionFrom: f.objectionFrom || null, objectionTo: f.objectionTo || null, ordersFrom: f.ordersFrom || null, effectiveOn: f.effectiveOn || null, generalCategory: f.generalCategory || null, formId: f.formId ? Number(f.formId) : null });
       onDone();
     } catch (err) { Swal.fire('Unable to save', errMsg(err), 'error'); } finally { setSaving(false); }
   }
@@ -51,6 +54,18 @@ function WindowForm({ initial, options, scope, onDone, onCancel }) {
           </select>
         </div>
         <div className="col-md-3"><label className="form-label small mb-1">Open only for employees under</label><OrgNodeSelect lookups={scope} value={f.scopeNodeId} onChange={(v) => set('scopeNodeId', v)} placeholder="Everyone" /></div>
+
+        <div className="col-md-8">
+          <label className="form-label small mb-1">Request form for this window (optional)</label>
+          <div className="input-group input-group-sm">
+            <select className="form-select" value={f.formId || ''} onChange={(e) => set('formId', e.target.value)}>
+              <option value="">Use the form of the transfer type</option>
+              {(options.forms || []).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select>
+            {onManageForms && <button type="button" className="btn btn-outline-secondary" onClick={onManageForms}><i className="bi bi-ui-checks-grid me-1" />Create / edit forms</button>}
+          </div>
+          <div className="form-text">Applications made in this window are filled with this form instead of the transfer type's form.</div>
+        </div>
 
         <div className="col-12"><div className="text-uppercase text-muted small fw-bold border-bottom pb-1">Timeline (date and time)</div></div>
         {dt('applyFrom', 'Applications open', true)}{dt('applyTo', 'Applications close', true)}<div className="col-md-4" />
@@ -85,6 +100,9 @@ function WindowForm({ initial, options, scope, onDone, onCancel }) {
 
 export default function TransferWindows() {
   const { data: scope } = useOrgScope();
+  const accessAll = useTransferAccess();
+  const wa = accessAll?.windows;
+  const [showForms, setShowForms] = useState(false);
   const [options, setOptions] = useState(null);
   const [list, setList] = useState(null);
   const [edit, setEdit] = useState(null);     // null | form initial
@@ -93,7 +111,7 @@ export default function TransferWindows() {
   const [busy, setBusy] = useState(false);
 
   const reload = () => listWindows().then(setList).catch((e) => Swal.fire('Unable to load', errMsg(e), 'error'));
-  useEffect(() => { reload(); getWindowOptions().then(setOptions).catch((e) => Swal.fire('Unable to load', errMsg(e), 'error')); }, []);
+  useEffect(() => { if (wa?.view) { reload(); getWindowOptions().then(setOptions).catch((e) => Swal.fire('Unable to load', errMsg(e), 'error')); } }, [wa?.view]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadDetail = (id) => getWindow(id).then(setDetail).catch((e) => Swal.fire('Unable to load', errMsg(e), 'error'));
   useEffect(() => { if (openId) loadDetail(openId); else setDetail(null); }, [openId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -111,10 +129,12 @@ export default function TransferWindows() {
     try { await resolveObjection(o.id, r.value); await loadDetail(openId); } catch (e) { Swal.fire('Unable to resolve', errMsg(e), 'error'); }
   }
 
-  const toForm = (w, quotas) => ({ id: w.id, name: w.name, typeKey: w.typeKey, scopeNodeId: w.scopeNodeId || '', applyFrom: w.applyFrom || '', applyTo: w.applyTo || '', objectionFrom: w.objectionFrom || '', objectionTo: w.objectionTo || '', ordersFrom: w.ordersFrom || '', effectiveOn: w.effectiveOn || '', totalSeats: w.totalSeats ?? '', generalCategory: w.generalCategory || '', overflowToGeneral: w.overflowToGeneral, quotas: quotas || [] });
+  const toForm = (w, quotas) => ({ id: w.id, name: w.name, typeKey: w.typeKey, scopeNodeId: w.scopeNodeId || '', applyFrom: w.applyFrom || '', applyTo: w.applyTo || '', objectionFrom: w.objectionFrom || '', objectionTo: w.objectionTo || '', ordersFrom: w.ordersFrom || '', effectiveOn: w.effectiveOn || '', totalSeats: w.totalSeats ?? '', generalCategory: w.generalCategory || '', overflowToGeneral: w.overflowToGeneral, quotas: quotas || [], formId: w.formId || '' });
 
   async function editWindow(id) { const x = await getWindow(id); setEdit(toForm(x.window, x.quotas)); }
 
+  if (!wa) return <div className="p-4 text-center"><span className="spinner-border spinner-border-sm" /></div>;
+  if (!wa.view) return <div className="container py-4"><div className="alert alert-warning">You do not have permission to view transfer windows.</div></div>;
   if (!list || !options || !scope) return <div className="p-4 text-center"><span className="spinner-border spinner-border-sm" /></div>;
   if (!options.policy) return <div className="container py-4"><div className="alert alert-warning">No transfer policy is active yet.</div></div>;
 
@@ -127,10 +147,10 @@ export default function TransferWindows() {
           <button className="btn btn-outline-secondary btn-sm" onClick={() => setOpenId(null)}><i className="bi bi-arrow-left me-1" />Windows</button>
           <h5 className="mb-0">{w.name}</h5><StatusBadge status={w.status} /><span className="text-muted small">{phase(w)}</span>
           <div className="ms-auto d-flex flex-wrap gap-2">
-            {w.status === 'DRAFT' && <button className="btn btn-success btn-sm" disabled={busy} onClick={() => act(w.id, 'publish', 'Publish this window?')}>Publish</button>}
-            {['PUBLISHED', 'RANKED', 'LIST_PUBLISHED'].includes(w.status) && <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => act(w.id, 'rank', 'Run the ranking now?')}>Run ranking</button>}
-            {['RANKED', 'LIST_PUBLISHED'].includes(w.status) && <button className="btn btn-outline-primary btn-sm" disabled={busy} onClick={() => act(w.id, 'publish-list', 'Publish the list to applicants?')}>Publish list</button>}
-            {w.status === 'LIST_PUBLISHED' && <button className="btn btn-danger btn-sm" disabled={busy} onClick={() => act(w.id, 'finalize', 'Finalize? Selected applicants are approved for orders and the rest are closed.')}>Finalize</button>}
+            {wa.edit && w.status === 'DRAFT' && <button className="btn btn-success btn-sm" disabled={busy} onClick={() => act(w.id, 'publish', 'Publish this window?')}>Publish</button>}
+            {wa.edit && ['PUBLISHED', 'RANKED', 'LIST_PUBLISHED'].includes(w.status) && <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => act(w.id, 'rank', 'Run the ranking now?')}>Run ranking</button>}
+            {wa.edit && ['RANKED', 'LIST_PUBLISHED'].includes(w.status) && <button className="btn btn-outline-primary btn-sm" disabled={busy} onClick={() => act(w.id, 'publish-list', 'Publish the list to applicants?')}>Publish list</button>}
+            {wa.edit && w.status === 'LIST_PUBLISHED' && <button className="btn btn-danger btn-sm" disabled={busy} onClick={() => act(w.id, 'finalize', 'Finalize? Selected applicants are approved for orders and the rest are closed.')}>Finalize</button>}
           </div>
         </div>
 
@@ -168,7 +188,7 @@ export default function TransferWindows() {
               <li key={o.id} className="list-group-item">
                 <div className="d-flex gap-2 align-items-start">
                   <div className="flex-grow-1"><b>{o.requestNo}</b> · {o.byName}<div style={{ whiteSpace: 'pre-wrap' }}>{o.text}</div>{o.resolution && <div className="small text-success mt-1">Decision: {o.resolution}</div>}</div>
-                  {o.status === 'OPEN' ? <button className="btn btn-sm btn-outline-primary" onClick={() => resolve(o)}>Decide</button> : <span className="badge text-bg-success">Resolved</span>}
+                  {o.status === 'OPEN' ? (wa.edit ? <button className="btn btn-sm btn-outline-primary" onClick={() => resolve(o)}>Decide</button> : <span className="badge text-bg-warning">Open</span>) : <span className="badge text-bg-success">Resolved</span>}
                 </div>
               </li>
             ))}
@@ -183,10 +203,16 @@ export default function TransferWindows() {
     <div className="container-fluid py-3">
       <div className="d-flex align-items-center mb-3 gap-2">
         <h5 className="mb-0">Transfer windows</h5>
-        <button className="btn btn-primary btn-sm ms-auto" onClick={() => setEdit({ ...blank })}><i className="bi bi-plus-lg me-1" />New window</button>
+        {accessAll.policy.view && <button className="btn btn-outline-secondary btn-sm ms-auto" onClick={() => setShowForms(true)}><i className="bi bi-ui-checks-grid me-1" />Request forms</button>}
+        {wa.add && <button className={`btn btn-primary btn-sm ${accessAll.policy.view ? '' : 'ms-auto'}`} onClick={() => setEdit({ ...blank })}><i className="bi bi-plus-lg me-1" />New window</button>}
       </div>
       {options.types.length === 0 && <div className="alert alert-warning small">The active policy has no window-type transfer. Add one in Transfer Policy and finalize a new version.</div>}
-      {edit && <WindowForm key={edit.id || 'new'} initial={edit} options={options} scope={scope} onDone={() => { setEdit(null); reload(); }} onCancel={() => setEdit(null)} />}
+      {edit && <WindowForm key={edit.id || 'new'} initial={edit} options={options} scope={scope} onManageForms={accessAll.policy.view ? () => setShowForms(true) : null} onDone={() => { setEdit(null); reload(); }} onCancel={() => setEdit(null)} />}
+      {showForms && (
+        <Modal title="Transfer request forms" size="modal-xl" onClose={() => { setShowForms(false); getWindowOptions().then(setOptions).catch(() => {}); }}>
+          <TransferFormBuilder access={accessAll.policy} onChanged={() => getWindowOptions().then(setOptions).catch(() => {})} />
+        </Modal>
+      )}
 
       <div className="card">
         <div className="table-responsive">
@@ -198,8 +224,8 @@ export default function TransferWindows() {
                   <td>{w.name}</td><td className="small">{fmtDateTime(w.applyFrom)} → {fmtDateTime(w.applyTo)}</td><td className="small">{phase(w)}</td><td><StatusBadge status={w.status} /></td><td>{w.requests}</td>
                   <td className="text-end text-nowrap">
                     <button className="btn btn-sm btn-outline-primary me-1" onClick={() => setOpenId(w.id)}>Open</button>
-                    {['DRAFT', 'PUBLISHED'].includes(w.status) && <button className="btn btn-sm btn-outline-secondary me-1" onClick={() => editWindow(w.id)}><i className="bi bi-pencil" /></button>}
-                    {w.status === 'DRAFT' && <button className="btn btn-sm btn-outline-danger" onClick={async () => { const r = await Swal.fire({ title: 'Delete this draft window?', icon: 'warning', showCancelButton: true }); if (r.isConfirmed) { try { await deleteWindow(w.id); reload(); } catch (e) { Swal.fire('Unable to delete', errMsg(e), 'error'); } } }}><i className="bi bi-trash" /></button>}
+                    {wa.edit && ['DRAFT', 'PUBLISHED'].includes(w.status) && <button className="btn btn-sm btn-outline-secondary me-1" onClick={() => editWindow(w.id)}><i className="bi bi-pencil" /></button>}
+                    {wa.delete && w.status === 'DRAFT' && <button className="btn btn-sm btn-outline-danger" onClick={async () => { const r = await Swal.fire({ title: 'Delete this draft window?', icon: 'warning', showCancelButton: true }); if (r.isConfirmed) { try { await deleteWindow(w.id); reload(); } catch (e) { Swal.fire('Unable to delete', errMsg(e), 'error'); } } }}><i className="bi bi-trash" /></button>}
                   </td>
                 </tr>
               ))}

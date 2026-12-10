@@ -1,8 +1,8 @@
 {
   "version": 2,
-  "dgSpecHash": "xO2Gw+XfPJs=",
+  "dgSpecHash": "cuRRqBbRc8w=",
   "success": true,
-  "projectFilePath": "C:\\xampp\\htdocs\\proj\\hhrms\\hrms\\filestorageserver\\FileStorageServer.csproj",
+  "projectFilePath": "C:\\xampp\\htdocs\\proj\\hrms\\filestorageserver\\FileStorageServer.csproj",
   "expectedPackageFiles": [
     "C:\\Users\\otpl-\\.nuget\\packages\\microsoft.aspnetcore.authentication.jwtbearer\\10.0.0\\microsoft.aspnetcore.authentication.jwtbearer.10.0.0.nupkg.sha512",
     "C:\\Users\\otpl-\\.nuget\\packages\\microsoft.identitymodel.abstractions\\8.0.1\\microsoft.identitymodel.abstractions.8.0.1.nupkg.sha512",

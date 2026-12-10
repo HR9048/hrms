@@ -3,6 +3,8 @@ import Swal from 'sweetalert2';
 import { listPolicies, getPolicy, createPolicy, updatePolicy, deletePolicy, clonePolicy, finalizePolicy, savePolicyPart } from '../../api/transfers';
 import { listEmployees } from '../../api/employeeMaster';
 import { errMsg, fmtDate } from './TransferBits';
+import useTransferAccess from '../../hooks/useTransferAccess';
+import TransferFormBuilder from './TransferFormBuilder';
 
 const MODES = [['INDIVIDUAL', 'Single request'], ['MUTUAL', 'Mutual exchange (two employees)'], ['WINDOW', 'Window (application period, ranking)']];
 const INITIATORS = [['MANAGEMENT', 'Management'], ['EMPLOYEE', 'Employee'], ['BOTH', 'Both']];
@@ -13,6 +15,13 @@ const APPLY = [['JOINING', 'When the employee joins'], ['RELIEVING', 'When the e
 const STRENGTH = [['WARN', 'Warn'], ['RELAX', 'Needs relaxation'], ['BLOCK', 'Block']];
 const ACTIONS = [['RECOMMEND', 'Recommend'], ['NOC', 'No-objection'], ['APPROVE', 'Approve (final)']];
 const ANCHORS = [['EITHER', 'Covers the current or the receiving office'], ['FROM', 'Covers the current office'], ['TO', 'Covers the receiving office']];
+// which nodes may act at a step, by their position in the data flow chart
+const SCOPE_MODES = [
+  ['SELF_OR_HIGHER', 'The node itself and its higher (parent) nodes'],
+  ['SELF', 'Only the node itself (no parent nodes)'],
+  ['HIGHER', 'Only higher (parent) nodes, not the node itself'],
+  ['ANY', 'Any node that has the role (other nodes too)'],
+];
 const KINDS = {
   MIN_TENURE: { label: 'Minimum stay at the current place', defaults: { default: 3, byGroup: {} } },
   MIN_SERVICE: { label: 'Minimum service', defaults: { years: 5 } },
@@ -100,7 +109,7 @@ function PeoplePicker({ ids, names, onChange, disabled }) {
   );
 }
 
-function PolicyEditor({ id, onBack }) {
+function PolicyEditor({ id, onBack, access }) {
   const [d, setD] = useState(null);
   const [tab, setTab] = useState('types');
   const [types, setTypes] = useState([]);
@@ -111,6 +120,7 @@ function PolicyEditor({ id, onBack }) {
   const [fmap, setFmap] = useState({});
   const [names, setNames] = useState({});
   const [busy, setBusy] = useState(false);
+  const [allForm, setAllForm] = useState('');
 
   async function load() {
     const x = await getPolicy(id);
@@ -130,7 +140,8 @@ function PolicyEditor({ id, onBack }) {
 
   if (!d) return <div className="p-4 text-center"><span className="spinner-border spinner-border-sm" /></div>;
 
-  const draft = d.policy.status === 'DRAFT';
+  const isDraft = d.policy.status === 'DRAFT';
+  const draft = isDraft && access.edit;   // editable only while a draft AND the role has Edit on the Transfer Policy menu
   const typeKeys = d.types.map((t) => t.typeKey);
 
   async function save(part, rows) {
@@ -152,7 +163,7 @@ function PolicyEditor({ id, onBack }) {
 
   const upd = (setter) => (i, patch) => setter((prev) => prev.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
   const updType = upd(setTypes); const updCat = upd(setCats); const updRule = upd(setRules); const updRot = upd(setRot);
-  const tabs = [['types', 'Types'], ['categories', 'Reason categories'], ['rules', 'Rules'], ['steps', 'Workflow'], ['rotation', 'Rotation'], ['fieldmap', 'Field mapping']];
+  const tabs = [['types', 'Types'], ['categories', 'Reason categories'], ['rules', 'Rules'], ['steps', 'Workflow'], ['rotation', 'Rotation'], ['fieldmap', 'Field mapping'], ['forms', 'Forms']];
 
   return (
     <div className="container-fluid py-3">
@@ -162,10 +173,11 @@ function PolicyEditor({ id, onBack }) {
         <span className={`badge ${draft ? 'text-bg-warning' : d.policy.status === 'ACTIVE' ? 'text-bg-success' : 'text-bg-secondary'}`}>{d.policy.status}</span>
         <div className="ms-auto d-flex gap-2">
           {draft && <button className="btn btn-danger btn-sm" onClick={finalize}><i className="bi bi-lock me-1" />Finalize</button>}
-          {!draft && <button className="btn btn-primary btn-sm" onClick={newVersion}><i className="bi bi-files me-1" />Create new version</button>}
+          {!isDraft && access.add && <button className="btn btn-primary btn-sm" onClick={newVersion}><i className="bi bi-files me-1" />Create new version</button>}
         </div>
       </div>
-      {!draft ? <div className="alert alert-secondary py-2 small">This version is finalized and read-only.</div>
+      {!isDraft ? <div className="alert alert-secondary py-2 small">This version is finalized and read-only.</div>
+        : !access.edit ? <div className="alert alert-secondary py-2 small">You can view this draft but you do not have permission to change it.</div>
         : <div className="alert alert-info py-2 small">Save each tab after editing it. Rules start as <b>Warn</b>, so nothing blocks a request until the corporation confirms its real rules.</div>}
 
       <ul className="nav nav-tabs mb-3 flex-nowrap overflow-auto">
@@ -174,6 +186,19 @@ function PolicyEditor({ id, onBack }) {
 
       {tab === 'types' && (
         <>
+          {draft && (
+            <div className="card mb-2">
+              <div className="card-body py-2 d-flex flex-wrap align-items-center gap-2 small">
+                <b>Use one form for every type:</b>
+                <select className="form-select form-select-sm w-auto" value={allForm} onChange={(e) => setAllForm(e.target.value)}>
+                  <option value="">— Select a form —</option>
+                  {d.forms.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+                </select>
+                <button className="btn btn-sm btn-outline-primary" disabled={!allForm} onClick={() => setTypes(types.map((t) => ({ ...t, formId: Number(allForm) })))}>Apply to all types</button>
+                <span className="text-muted">Then press "Save types". Each type can still have its own form. Forms are created in the Forms tab.</span>
+              </div>
+            </div>
+          )}
           {types.map((t, i) => (
             <div className="card mb-2" key={i}>
               <div className="card-body">
@@ -187,6 +212,12 @@ function PolicyEditor({ id, onBack }) {
                   <F label="Designation change"><Select disabled={!draft} value={t.desigChange} options={CHANGE} onChange={(v) => updType(i, { desigChange: v })} /></F>
                   <F label="Effect on seniority"><Select disabled={!draft} value={t.seniorityEffect} options={SENIORITY} onChange={(v) => updType(i, { seniorityEffect: v })} /></F>
                   <F label="Posting changes"><Select disabled={!draft} value={t.applyOn} options={APPLY} onChange={(v) => updType(i, { applyOn: v })} /></F>
+                  <F label="Request form">
+                    <select className="form-select form-select-sm" disabled={!draft} value={t.formId ?? ''} onChange={(e) => updType(i, { formId: e.target.value ? Number(e.target.value) : null })}>
+                      <option value="">No form</option>
+                      {d.forms.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+                    </select>
+                  </F>
                   <div className="col-md-9 d-flex flex-wrap align-items-end gap-3 pb-1">
                     <Check disabled={!draft} label="Employee consent needed" checked={t.needsConsent} onChange={(v) => updType(i, { needsConsent: v })} />
                     <Check disabled={!draft} label="Reason category needed" checked={t.needsCategory} onChange={(v) => updType(i, { needsCategory: v })} />
@@ -194,24 +225,13 @@ function PolicyEditor({ id, onBack }) {
                     {draft && <button className="btn btn-sm btn-outline-danger ms-auto" onClick={() => setTypes(types.filter((_, x) => x !== i))}><i className="bi bi-trash me-1" />Remove</button>}
                   </div>
 
-                  {t.initiatedBy !== 'EMPLOYEE' && (
-                    <div className="col-12 small">
-                      <b>Roles that can raise this:</b>{' '}
-                      {d.roles.map((r) => (
-                        <Check key={r.code} disabled={!draft} label={r.name}
-                          checked={(t.raiseRoles || []).includes(r.code)}
-                          onChange={() => updType(i, { raiseRoles: toggle(t.raiseRoles || [], r.code) })} />
-                      ))}
-                      <div className="text-muted">None ticked = any login that has Add on the New Transfer menu.</div>
-                    </div>
-                  )}
                 </div>
               </div>
             </div>
           ))}
           {draft && (
             <div className="d-flex gap-2">
-              <button className="btn btn-outline-primary btn-sm" onClick={() => setTypes([...types, { typeKey: '', name: '', procMode: 'INDIVIDUAL', initiatedBy: 'MANAGEMENT', raiseRoles: [], needsConsent: false, needsCategory: false, vacancyCheck: 'NONE', deptChange: 'NONE', desigChange: 'NONE', seniorityEffect: 'RETAIN', applyOn: 'JOINING', isEnabled: true }])}>+ Add type</button>
+              <button className="btn btn-outline-primary btn-sm" onClick={() => setTypes([...types, { typeKey: '', name: '', procMode: 'INDIVIDUAL', initiatedBy: 'MANAGEMENT', formId: null, needsConsent: false, needsCategory: false, vacancyCheck: 'NONE', deptChange: 'NONE', desigChange: 'NONE', seniorityEffect: 'RETAIN', applyOn: 'JOINING', isEnabled: true }])}>+ Add type</button>
               <button className="btn btn-primary btn-sm ms-auto" disabled={busy} onClick={() => save('types', types)}>Save types</button>
             </div>
           )}
@@ -222,7 +242,7 @@ function PolicyEditor({ id, onBack }) {
         <div className="card">
           <div className="table-responsive">
             <table className="table table-sm align-middle mb-0">
-              <thead className="table-light"><tr><th>Key</th><th>Name</th><th style={{ width: 90 }}>Priority</th><th>Required document</th><th>No vacancy needed</th><th>On</th><th /></tr></thead>
+              <thead className="table-light"><tr><th>Key</th><th>Name</th><th style={{ width: 90 }}>Priority</th><th>Required document</th><th>Request form</th><th>No vacancy needed</th><th>On</th><th /></tr></thead>
               <tbody>
                 {cats.map((t, i) => (
                   <tr key={i}>
@@ -230,6 +250,12 @@ function PolicyEditor({ id, onBack }) {
                     <td style={{ minWidth: 200 }}><input className="form-control form-control-sm" disabled={!draft} value={t.name} onChange={(e) => updCat(i, { name: e.target.value })} /></td>
                     <td><input type="number" min="1" className="form-control form-control-sm" disabled={!draft} value={t.priorityRank} onChange={(e) => updCat(i, { priorityRank: Number(e.target.value) })} /></td>
                     <td style={{ minWidth: 200 }}><input className="form-control form-control-sm" placeholder="None" disabled={!draft} value={t.docLabel || ''} onChange={(e) => updCat(i, { docLabel: e.target.value })} /></td>
+                    <td style={{ minWidth: 170 }}>
+                      <select className="form-select form-select-sm" disabled={!draft} value={t.formId ?? ''} onChange={(e) => updCat(i, { formId: e.target.value ? Number(e.target.value) : null })}>
+                        <option value="">Same as the type</option>
+                        {d.forms.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+                      </select>
+                    </td>
                     <td className="text-center"><input type="checkbox" className="form-check-input" disabled={!draft} checked={t.waivesVacancy} onChange={(e) => updCat(i, { waivesVacancy: e.target.checked })} /></td>
                     <td className="text-center"><input type="checkbox" className="form-check-input" disabled={!draft} checked={t.isEnabled} onChange={(e) => updCat(i, { isEnabled: e.target.checked })} /></td>
                     <td>{draft && <button className="btn btn-sm btn-outline-danger" onClick={() => setCats(cats.filter((_, x) => x !== i))}><i className="bi bi-trash" /></button>}</td>
@@ -240,7 +266,7 @@ function PolicyEditor({ id, onBack }) {
           </div>
           {draft && (
             <div className="card-footer d-flex gap-2">
-              <button className="btn btn-outline-primary btn-sm" onClick={() => setCats([...cats, { categoryKey: '', name: '', priorityRank: 100, docLabel: '', waivesVacancy: false, isEnabled: true }])}>+ Add category</button>
+              <button className="btn btn-outline-primary btn-sm" onClick={() => setCats([...cats, { categoryKey: '', name: '', priorityRank: 100, docLabel: '', formId: null, waivesVacancy: false, isEnabled: true }])}>+ Add category</button>
               <button className="btn btn-primary btn-sm ms-auto" disabled={busy} onClick={() => save('categories', cats)}>Save categories</button>
             </div>
           )}
@@ -322,7 +348,8 @@ function PolicyEditor({ id, onBack }) {
                       {s.authority === 'ROLE' ? (
                         <div className="mt-2 small">
                           <b>Roles:</b> {d.roles.map((r) => <Check key={r.code} disabled={!draft} label={r.name} checked={s.roleCodes.includes(r.code)} onChange={() => setStep({ roleCodes: toggle(s.roleCodes, r.code) })} />)}
-                          <div className="row g-2 mt-1"><F cls="col-md-6" label="Data-flow scope (who may see and act)"><Select disabled={!draft} value={s.anchor} options={ANCHORS} onChange={(v) => setStep({ anchor: v })} /></F></div>
+                          <div className="row g-2 mt-1"><F cls="col-md-6" label="Data-flow scope (who may see and act)"><Select disabled={!draft} value={s.anchor} options={ANCHORS} onChange={(v) => setStep({ anchor: v })} /></F>
+                          <F cls="col-md-6" label="Which nodes may act (position in the data flow)"><Select disabled={!draft} value={s.scopeMode || 'SELF_OR_HIGHER'} options={SCOPE_MODES} onChange={(v) => setStep({ scopeMode: v })} /></F></div>
                         </div>
                       ) : (
                         <div className="mt-2 small"><b>Employees:</b><PeoplePicker disabled={!draft} ids={s.employeeIds} names={names} onChange={(ids) => setStep({ employeeIds: ids })} /></div>
@@ -330,7 +357,7 @@ function PolicyEditor({ id, onBack }) {
                     </div>
                   );
                 })}
-                {draft && <button className="btn btn-sm btn-outline-primary" onClick={() => setSteps({ ...steps, [t.typeKey]: [...(steps[t.typeKey] || []), { name: '', action: 'RECOMMEND', authority: 'ROLE', roleCodes: [], employeeIds: [], anchor: 'EITHER' }] })}>+ Add step</button>}
+                {draft && <button className="btn btn-sm btn-outline-primary" onClick={() => setSteps({ ...steps, [t.typeKey]: [...(steps[t.typeKey] || []), { name: '', action: 'RECOMMEND', authority: 'ROLE', roleCodes: [], employeeIds: [], anchor: 'EITHER', scopeMode: 'SELF_OR_HIGHER' }] })}>+ Add step</button>}
               </div>
             </div>
           ))}
@@ -338,7 +365,7 @@ function PolicyEditor({ id, onBack }) {
             <div className="d-flex">
               <div className="small text-muted me-3 align-self-center">The last step of every type must be an Approve step. For window types this step verifies eligibility; the committee decides at the window's end.</div>
               <button className="btn btn-primary btn-sm ms-auto" disabled={busy}
-                onClick={() => save('steps', d.types.flatMap((t) => (steps[t.typeKey] || []).map((s) => ({ typeKey: t.typeKey, name: s.name, action: s.action, authority: s.authority, roleCodes: s.roleCodes, employeeIds: s.employeeIds, anchor: s.anchor }))))}>
+                onClick={() => save('steps', d.types.flatMap((t) => (steps[t.typeKey] || []).map((s) => ({ typeKey: t.typeKey, name: s.name, action: s.action, authority: s.authority, roleCodes: s.roleCodes, employeeIds: s.employeeIds, anchor: s.anchor, scopeMode: s.scopeMode || 'SELF_OR_HIGHER' }))))}>
                 Save workflow
               </button>
             </div>
@@ -401,6 +428,10 @@ function PolicyEditor({ id, onBack }) {
         </div>
       )}
 
+      {tab === 'forms' && (
+        <TransferFormBuilder access={access} onChanged={async () => { const x = await getPolicy(id); setD((prev) => ({ ...prev, forms: x.forms })); }} />
+      )}
+
       {draft && (
         <div className="mt-3">
           <label className="form-label small">Notes for this version</label>
@@ -415,13 +446,15 @@ function PolicyEditor({ id, onBack }) {
 }
 
 export default function TransferPolicy() {
+  const accessAll = useTransferAccess();
+  const pa = accessAll?.policy;
   const [list, setList] = useState(null);
   const [openId, setOpenId] = useState(null);
   const [name, setName] = useState('');
   const [preset, setPreset] = useState('starter');
 
   const reload = () => listPolicies().then(setList).catch((e) => Swal.fire('Unable to load', errMsg(e), 'error'));
-  useEffect(() => { reload(); }, []);
+  useEffect(() => { if (pa?.view) reload(); }, [pa?.view]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function create(e) {
     e.preventDefault();
@@ -433,12 +466,15 @@ export default function TransferPolicy() {
     try { await deletePolicy(p.id); reload(); } catch (err) { Swal.fire('Unable to delete', errMsg(err), 'error'); }
   }
 
-  if (openId) return <PolicyEditor id={openId} onBack={(next) => { setOpenId(next || null); reload(); }} />;
+  if (!pa) return <div className="p-4 text-center"><span className="spinner-border spinner-border-sm" /></div>;
+  if (!pa.view) return <div className="alert alert-warning m-3">You do not have permission to view transfer policies.</div>;
+  if (openId) return <PolicyEditor id={openId} access={pa} onBack={(next) => { setOpenId(next || null); reload(); }} />;
   if (!list) return <div className="p-4 text-center"><span className="spinner-border spinner-border-sm" /></div>;
 
   return (
     <div className="container-fluid py-3" style={{ maxWidth: 1000 }}>
       <h5 className="mb-3">Transfer policy</h5>
+      {pa.add && (
       <form className="card mb-3" onSubmit={create}>
         <div className="card-body row g-2 align-items-end">
           <F cls="col-md-5" label="New policy name"><input className="form-control form-control-sm" required value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Corporation Transfer Policy" /></F>
@@ -446,6 +482,7 @@ export default function TransferPolicy() {
           <div className="col-md-3"><button className="btn btn-primary btn-sm w-100">Create draft</button></div>
         </div>
       </form>
+      )}
       <div className="card">
         <div className="table-responsive">
           <table className="table align-middle mb-0">
@@ -457,8 +494,8 @@ export default function TransferPolicy() {
                   <td><span className={`badge ${p.status === 'ACTIVE' ? 'text-bg-success' : p.status === 'DRAFT' ? 'text-bg-warning' : 'text-bg-secondary'}`}>{p.status}</span></td>
                   <td>{fmtDate(p.effectiveFrom)}</td><td>{p.requests}</td>
                   <td className="text-end text-nowrap">
-                    <button className="btn btn-sm btn-outline-primary me-1" onClick={() => setOpenId(p.id)}>{p.status === 'DRAFT' ? 'Edit' : 'View'}</button>
-                    {p.status === 'DRAFT' && <button className="btn btn-sm btn-outline-danger" onClick={() => remove(p)}><i className="bi bi-trash" /></button>}
+                    <button className="btn btn-sm btn-outline-primary me-1" onClick={() => setOpenId(p.id)}>{p.status === 'DRAFT' && pa.edit ? 'Edit' : 'View'}</button>
+                    {p.status === 'DRAFT' && pa.delete && <button className="btn btn-sm btn-outline-danger" onClick={() => remove(p)}><i className="bi bi-trash" /></button>}
                   </td>
                 </tr>
               ))}

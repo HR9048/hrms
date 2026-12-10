@@ -8,7 +8,8 @@ import { useAccess } from '../context/AccessContext';
 //   parent   route_path of the menu item whose permissions apply
 //   requires permission the user needs on that parent to open the page: can_view | can_add | can_edit | can_delete
 export const SUB_ROUTES = [
-    { path: '/employee/:id/edit', parent: '/employee/All', requires: 'can_edit' }
+    { path: '/employee/:id/edit', parent: '/employee/All', requires: 'can_edit' },
+    { path: '/transfers/:id', parent: '/transfers/list', requires: 'can_view' }
 ];
 
 export default function usePageAccess() {

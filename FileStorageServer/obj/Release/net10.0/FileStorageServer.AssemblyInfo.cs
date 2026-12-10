@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("FileStorageServer")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+1db572fdb64191cafcbd398fc6dbad8f0b6bc7f5")]
 [assembly: System.Reflection.AssemblyProductAttribute("FileStorageServer")]
 [assembly: System.Reflection.AssemblyTitleAttribute("FileStorageServer")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

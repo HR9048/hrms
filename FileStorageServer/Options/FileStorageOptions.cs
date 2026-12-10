@@ -19,4 +19,15 @@ public class FileStorageOptions
     public int SecureUrlLifetimeMinutes { get; set; } = 10;
     public long MaxFileSizeBytes { get; set; } = 20 * 1024 * 1024;
     public string[] AllowedExtensions { get; set; } = Array.Empty<string>();
+
+    // Optional rules for one folder (and the folders below it), for example transfer_docs: images and PDF only.
+    public CategoryRule[] CategoryRules { get; set; } = Array.Empty<CategoryRule>();
+}
+
+public class CategoryRule
+{
+    public string Prefix { get; set; } = string.Empty;                       // e.g. "transfer_docs" (also matches transfer_docs/2026)
+    public string[] AllowedExtensions { get; set; } = Array.Empty<string>(); // replaces the global list for this folder
+    public bool VerifyContent { get; set; }                                  // the file's first bytes must match its extension
+    public long MaxFileSizeBytes { get; set; }                               // 0 = use the global limit
 }

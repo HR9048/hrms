@@ -1,4 +1,5 @@
 using System.Data;
+using System.Text.Json;
 using Dapper;
 using HrmsBackend.Common;
 using HrmsBackend.Data;
@@ -14,23 +15,22 @@ namespace HrmsBackend.Controllers;
 [Authorize]
 public class TransferController : TransferBase
 {
-    private const string NewPageRoute = "/transfers/new";           // Add here = may raise requests for other employees
-    private const string RotationRoute = "/transfers/rotation";     // View = see the due list, Add = raise transfers from it
-
     private readonly FileStorageClient _files;
 
     public TransferController(DbConnectionFactory db, FileStorageClient files) : base(db) { _files = files; }
 
-    public record DecideBody(string Decision, string? Remarks, string? RelaxationReason);
+    public record DecideBody(string Decision, string? Remarks, string? RelaxationReason, bool Verified = false);
+    public record DocVerifyBody(string? Status, string? Remarks);
     public record RemarksBody(string? Remarks);
     public record ConsentBody(bool Accept, string? Remarks);
-    public record ResubmitBody(string? Reason, List<DocInput>? Documents);
+    public record ResubmitBody(string? Reason, List<DocInput>? Documents, Dictionary<string, JsonElement>? Answers = null);
     public record OrderBody(string OrderNo, string OrderDate, string? FileId, string? FileName);
     public record BulkOrderBody(List<long>? Ids, string OrderNo, string OrderDate, string? FileId, string? FileName);
     public record DateBody(string Date);
     public record ObjectionBody(string Text);
     public record ReadBody(List<long>? Ids);
     public record RotationItem(long EmployeeId, int ToNodeId);
+    private class CurrentPost { public int? DepartmentId { get; set; } public int? DesignationId { get; set; } }
     public record RotationBody(string TypeKey, string? Reason, List<RotationItem>? Items, int? ToDepartmentId, int? ToDesignationId);
 
     // =========================================================
@@ -48,28 +48,18 @@ public class TransferController : TransferBase
     private static async Task<string?> LookupNameAsync(IDbConnection c, string table, string col, int? id) =>
         id == null ? null : await c.ExecuteScalarAsync<string?>($"SELECT {col} FROM {table} WHERE id=@id", new { id });
 
-    // Which transfer types this login may raise.
-    // - employee (no Add on /transfers/new): types started by EMPLOYEE or BOTH
-    // - management (Add on /transfers/new):   types started by MANAGEMENT or BOTH, limited to the roles ticked on the type
-    //   (no roles ticked = any management login; SUPERADMIN skips the role list)
-    private static (string[] Inits, string RoleSql) RaiseFilter(Actor me, bool canOthers) => (
-        canOthers ? new[] { "MANAGEMENT", "BOTH" } : new[] { "EMPLOYEE", "BOTH" },
-        canOthers && !me.Super ? " AND (raise_roles IS NULL OR raise_roles='' OR FIND_IN_SET(@role, raise_roles) > 0)" : "");
+    // Three modes, decided by the SELECTED account:
+    //  - EMPLOYEE:   the employee's own login applies for himself; types started by EMPLOYEE or BOTH
+    //  - MANAGEMENT: a non-employee login with the database permission Add on Apply-Transfer picks an employee inside its node data flow; types started by MANAGEMENT or BOTH
+    //  - NONE:       any other login cannot raise (it must switch to the Employee account)
+    private static string[] TypeInits(string mode) => mode == "MANAGEMENT" ? new[] { "MANAGEMENT", "BOTH" } : new[] { "EMPLOYEE", "BOTH" };
 
-    private static async Task AssertMayRaiseAsync(IDbConnection c, Actor me, string? typeKey, long employeeId, bool canOthers)
-    {
-        var policyId = await c.ExecuteScalarAsync<int?>("SELECT id FROM tr_policy WHERE status='ACTIVE' ORDER BY id DESC LIMIT 1");
-        var key = (typeKey ?? "").Trim().ToUpperInvariant();
-        if (policyId == null || await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM tr_type WHERE policy_id=@p AND type_key=@k", new { p = policyId, k = key }) == 0)
-            return; // PrepareAsync reports a missing policy or an unknown type
+    // who may withdraw / object: the employee login for requests about the employee; a management login for the requests it raised for others
+    private static bool Involved(Actor a, Req r) =>
+        a.IsEmployee ? IsSubject(a, r) : (r.CreatedBy == a.Id && !IsSubject(a, r));
 
-        if (!canOthers && employeeId != me.Id) throw new TrException("You can raise a transfer only for yourself.", 403);
-
-        var (inits, roleSql) = RaiseFilter(me, canOthers);
-        var ok = await c.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM tr_type WHERE policy_id=@p AND type_key=@k AND initiated_by IN @inits{roleSql}",
-            new { p = policyId, k = key, inits, role = me.Role });
-        if (ok == 0) throw new TrException("You are not allowed to raise this type of transfer.", 403);
-    }
+    // a returned request is corrected by the login mode it was raised in (self-raised = employee login, raised for others = management login)
+    private static bool CanResubmit(Actor a, Req r) => r.CreatedBy == a.Id && a.IsEmployee == (r.EmployeeId == r.CreatedBy);
 
     // the people a request concerns: the employee(s) and whoever raised it
     private static IEnumerable<long> Parties(Req r) => new long[] { r.EmployeeId, r.Employee2Id ?? 0, r.CreatedBy }.Where(x => x > 0).Distinct();
@@ -90,8 +80,11 @@ public class TransferController : TransferBase
     {
         var list = (docs ?? new()).Where(d => d != null).ToList();
         foreach (var d in list)
+        {
+            if (!IsAllowedDocumentName(d.FileName)) throw new TrException(DocumentRule);
             if (!FileIdRx.IsMatch(d.FileId ?? "") || string.IsNullOrWhiteSpace(d.FileName) || string.IsNullOrWhiteSpace(d.Label) || d.Label.Length > 100 || d.FileName.Length > 255)
                 throw new TrException("A document was not uploaded properly. Please attach it again.");
+        }
         return list;
     }
 
@@ -99,10 +92,11 @@ public class TransferController : TransferBase
     {
         var reason = (b.Reason ?? "").Trim();
         if (reason.Length < 5 || reason.Length > 4000) throw new TrException("Enter the reason for the transfer (at least 5 characters).");
-        var requested = OptDate(b.RequestedDate, "The preferred date");
+        var requested = DateTime.Now;   // the date and time the request is raised: set by the server, not chosen by the user
         var docs = CleanDocs(b.Documents);
         if (prep.Category?.DocLabel is { Length: > 0 } need && !docs.Any(d => string.Equals(d.Label, need, StringComparison.OrdinalIgnoreCase)))
             throw new TrException($"Attach the required document: {need}.");
+        if (prep.FormErrors.Count > 0) throw new TrException("Please complete the request form: " + prep.FormErrors[0].Message, 422, new { formErrors = prep.FormErrors });
         if (prep.Blocked) throw new TrException("This transfer cannot be requested. See the rules that failed.", 422, prep.Checks);
         if (prep.Steps.Count == 0) throw new TrException("No approval workflow is configured for this transfer type.", 409);
         return (reason, requested, docs);
@@ -131,13 +125,15 @@ public class TransferController : TransferBase
         await c.ExecuteAsync("UPDATE tr_request SET request_no=@no WHERE id=@id", new { id, no }, tx);
 
         foreach (var s in prep.Steps)
-            await c.ExecuteAsync("INSERT INTO tr_request_step (request_id, step_order, name, action, authority, role_codes, employee_ids, anchor) VALUES (@id,@o,@n,@a,@au,@r,@e,@an)",
-                new { id, o = s.StepOrder, n = s.Name, a = s.Action, au = s.Authority, r = s.RoleCodes, e = s.EmployeeIds, an = s.Anchor }, tx);
+            await c.ExecuteAsync("INSERT INTO tr_request_step (request_id, step_order, name, action, authority, role_codes, employee_ids, anchor, scope_mode) VALUES (@id,@o,@n,@a,@au,@r,@e,@an,@sm)",
+                new { id, o = s.StepOrder, n = s.Name, a = s.Action, au = s.Authority, r = s.RoleCodes, e = s.EmployeeIds, an = s.Anchor, sm = s.ScopeMode }, tx);
         foreach (var ch in prep.Checks)
             await c.ExecuteAsync("INSERT INTO tr_request_check (request_id, subject, rule_key, name, strength, state, message) VALUES (@id,@sub,@k,@n,@s,@st,@m)",
                 new { id, sub = ch.Subject, k = ch.RuleKey, n = ch.Name, s = ch.Strength, st = ch.State, m = ch.Message }, tx);
         foreach (var d in docs)
             await c.ExecuteAsync("INSERT INTO tr_request_doc (request_id, label, file_id, file_name, uploaded_by) VALUES (@id,@l,@f,@n,@by)", new { id, l = d.Label.Trim(), f = d.FileId, n = d.FileName.Trim(), by = me.Id }, tx);
+
+        if (prep.Form != null) await TransferForms.SaveRequestFormAsync(c, tx, id, prep.Form, prep.Answers, me.Id);
 
         await LogAsync(c, tx, id, logAction, me.Id, null);
 
@@ -155,62 +151,141 @@ public class TransferController : TransferBase
     // FORM, CHECK, SUBMIT
     // =========================================================
 
+    // GET access - what the logged-in role may do on each Transfer menu (from the database; the pages use it to show or hide actions)
+    [HttpGet("access")]
+    public Task<IActionResult> Access() => Run(async c =>
+    {
+        async Task<object> P(TrMenu m)
+        {
+            var g = await GrantAsync(c, m);
+            return new { view = g?.CanView == true, add = g?.CanAdd == true, edit = g?.CanEdit == true, delete = g?.CanDelete == true };
+        }
+        var me = await ActorAsync(c);
+        var mode = me.IsEmployee ? "EMPLOYEE" : await MenuPermAsync(c, TrMenus.Apply, "can_add") ? "MANAGEMENT" : "NONE";
+        return new
+        {
+            mode, isEmployee = me.IsEmployee, canApply = mode != "NONE",
+            policy = await P(TrMenus.Policy), windows = await P(TrMenus.Windows), vacancy = await P(TrMenus.Vacancy),
+            apply = await P(TrMenus.Apply), list = await P(TrMenus.List), rotation = await P(TrMenus.Rotation)
+        };
+    });
+
     // GET form - everything the New Transfer page needs
     [HttpGet("form")]
     public Task<IActionResult> Form() => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.Apply, "can_view", "apply for a transfer");
         var me = await ActorAsync(c);
         var policy = await c.QueryFirstOrDefaultAsync<PolicyRow>($"SELECT {PolicyCols} FROM tr_policy WHERE status='ACTIVE' ORDER BY id DESC LIMIT 1");
         if (policy == null) return new { policy = (object?)null };
 
         var map = await CurrentMappingAsync(c, me.Id);
-        var dest = await DataScope.OrgLookupsAsync(c, new DataScopeInfo { Unrestricted = true });
-        var canOthers = await MenuPermAsync(c, me, NewPageRoute, "can_add");
-        var (inits, roleSql) = RaiseFilter(me, canOthers);
+        // the employee's present department and designation (the form must not offer the same ones as a "new" value)
+        var cur = await c.QueryFirstOrDefaultAsync<CurrentPost>("SELECT department_id AS DepartmentId, designation_id AS DesignationId FROM employee_master WHERE employee_id=@id", new { id = me.Id });
+        var dest = await DataScope.OrgLookupsAsync(c, new DataScopeInfo { Unrestricted = true });   // the "To" choices are unchanged: any place
+        var canOthers = await CanRaiseOthersAsync(c, me);
+        var mode = me.IsEmployee ? "EMPLOYEE" : canOthers ? "MANAGEMENT" : "NONE";
         var now = DateTime.Now;
-        var windows = (await c.QueryAsync<WindowRow>($"SELECT {WindowCols} FROM tr_window WHERE policy_id=@id AND status='PUBLISHED' AND apply_to >= NOW() ORDER BY apply_from", new { id = policy.Id }))
-            .Select(w => new { w.Id, w.Name, w.TypeKey, w.ScopeNodeId, ApplyFrom = Dt(w.ApplyFrom), ApplyTo = Dt(w.ApplyTo), OpenNow = now >= w.ApplyFrom && now <= w.ApplyTo }).ToList();
+
+        var types = mode == "NONE" ? new List<TypeRow>()
+            : (await c.QueryAsync<TypeRow>($"SELECT {TypeCols} FROM tr_type WHERE policy_id=@id AND is_enabled=1 AND initiated_by IN @inits ORDER BY sort_order, id", new { id = policy.Id, inits = TypeInits(mode) })).ToList();
+        var cats = (await c.QueryAsync<CatRow>($"SELECT {CatCols} FROM tr_category WHERE policy_id=@id AND is_enabled=1 ORDER BY priority_rank, id", new { id = policy.Id })).ToList();
+        var windows = (await c.QueryAsync<WindowRow>($"SELECT {WindowCols} FROM tr_window WHERE policy_id=@id AND status='PUBLISHED' AND apply_to >= NOW() ORDER BY apply_from", new { id = policy.Id })).ToList();
+
+        // forms used by the visible types and by the open windows (a window's form overrides its type's form)
+        var forms = new List<FormSchema>();
+        foreach (var fid in types.Select(t => t.FormId).Concat(windows.Select(w => w.FormId)).Concat(cats.Select(x => x.FormId)).Where(x => x != null).Select(x => x!.Value).Distinct())
+            if (await TransferForms.LoadSchemaAsync(c, fid) is { } f) forms.Add(f);
 
         return new
         {
             policy = new { policy.Id, policy.Name, policy.Version },
-            types = (await c.QueryAsync<TypeRow>($"SELECT {TypeCols} FROM tr_type WHERE policy_id=@id AND is_enabled=1 AND initiated_by IN @inits{roleSql} ORDER BY sort_order, id", new { id = policy.Id, inits, role = me.Role }))
-                .Select(t => new { t.TypeKey, t.Name, t.ProcMode, t.InitiatedBy, NeedsConsent = t.NeedsConsent == 1, NeedsCategory = t.NeedsCategory == 1, t.VacancyCheck, t.DeptChange, t.DesigChange }).ToList(),
-            categories = (await c.QueryAsync<CatRow>($"SELECT {CatCols} FROM tr_category WHERE policy_id=@id AND is_enabled=1 ORDER BY priority_rank, id", new { id = policy.Id }))
-                .Select(t => new { t.CategoryKey, t.Name, t.DocLabel }).ToList(),
-            windows,
+            types = types.Select(t => new { t.TypeKey, t.Name, t.ProcMode, t.InitiatedBy, NeedsConsent = t.NeedsConsent == 1, NeedsCategory = t.NeedsCategory == 1, t.VacancyCheck, t.DeptChange, t.DesigChange, t.FormId }).ToList(),
+            categories = cats.Select(t => new { t.CategoryKey, t.Name, t.DocLabel, t.FormId }).ToList(),
+            windows = windows.Select(w => new { w.Id, w.Name, w.TypeKey, w.ScopeNodeId, ApplyFrom = Dt(w.ApplyFrom), ApplyTo = Dt(w.ApplyTo), OpenNow = now >= w.ApplyFrom && now <= w.ApplyTo, w.FormId }).ToList(),
+            forms,
             departments = (await c.QueryAsync("SELECT id AS id, dep_name AS name FROM departments WHERE active=1 ORDER BY sequence, dep_name")).ToDictList(),
             designations = (await c.QueryAsync("SELECT id AS id, name AS name FROM designations WHERE active=1 ORDER BY sequence, name")).ToDictList(),
             canRaiseForOthers = canOthers,
-            me = new { employeeId = me.Id, person = await PersonAsync(c, me.Id), path = map == null ? null : await NodePathAsync(c, map.NodeId) },
+            mode,
+            me = new { employeeId = me.Id, person = await PersonAsync(c, me.Id), path = map == null ? null : await NodePathAsync(c, map.NodeId), departmentId = cur?.DepartmentId, designationId = cur?.DesignationId },
+            employeeScope = canOthers ? await DataScope.OrgLookupsAsync(c, me.Scope) : null,   // nodes a management login may pick employees from
             destinations = new { organizations = dest.Organizations, nodeTypes = dest.NodeTypes, nodes = dest.Nodes }
         };
     });
 
-    // GET people?search= - find an exchange partner (code, name, designation, place only)
+    // GET people?search= - find an exchange partner (code, name, designation, place only).
+    // A management login only sees partners inside its own data flow; an employee searching for his own exchange can see everyone, as before.
     [HttpGet("people")]
     public Task<IActionResult> People([FromQuery] string? search) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.Apply, "can_view", "search for employees");
+        var me = await ActorAsync(c);
         var s = (search ?? "").Trim();
         if (s.Length < 2) return new List<object>();
         var like = Like(s);
-        return (await c.QueryAsync(@"SELECT e.employee_id AS id, e.employee_code AS code, TRIM(CONCAT(e.first_name,' ',COALESCE(e.last_name,''))) AS name, d.name AS designation, n.node_name AS place
+        var canOthers = await CanRaiseOthersAsync(c, me);
+        if (!me.IsEmployee && !canOthers) throw new TrException("This login cannot raise transfer requests. Switch to your Employee account.", 403);
+        var scopeSql = canOthers ? " AND " + DataScope.Clause(me.Scope, "m.node_id") : "";
+        return (await c.QueryAsync($@"SELECT e.employee_id AS id, e.employee_code AS code, TRIM(CONCAT(e.first_name,' ',COALESCE(e.last_name,''))) AS name, d.name AS designation, n.node_name AS place
             FROM employee_master e
             JOIN master_employee_organization_mapping m ON m.employee_id = e.employee_id AND m.is_current = 1
             JOIN master_organization_nodes n ON n.node_id = m.node_id
             LEFT JOIN designations d ON d.id = e.designation_id
-            WHERE e.status='ACTIVE' AND (e.employee_code LIKE @like OR CONCAT(e.first_name,' ',COALESCE(e.last_name,'')) LIKE @like)
+            WHERE e.status='ACTIVE'{scopeSql} AND (e.employee_code LIKE @like OR CONCAT(e.first_name,' ',COALESCE(e.last_name,'')) LIKE @like)
             ORDER BY e.employee_code LIMIT 8", new { like })).ToDictList();
+    });
+
+    // GET employees?search=&nodeId= - management mode: the employees this login may raise a transfer for.
+    // Strictly the login's own node and the nodes below it in the data flow (never parent nodes or other branches);
+    // nodeId only narrows the list further. The same rule is enforced again when the request is checked and submitted.
+    [HttpGet("employees")]
+    public Task<IActionResult> Employees([FromQuery] string? search, [FromQuery] int? nodeId) => Run(async c =>
+    {
+        await RequireMenuAsync(c, TrMenus.Apply, "can_add", "raise transfers for other employees");
+        var me = await ActorAsync(c);
+        if (me.IsEmployee) throw new TrException("An employee login can raise a transfer only for himself.", 403);
+        var s = (search ?? "").Trim();
+        if (s.Length < 2 && nodeId == null) return new List<object>();
+
+        var where = new List<string> { "e.status='ACTIVE'", DataScope.Clause(me.Scope, "m.node_id") };
+        var p = new DynamicParameters();
+        if (nodeId != null)
+        {
+            var nodes = await DataScope.SubtreeAsync(c, nodeId.Value, me.Scope);   // that node and below, cut back to the allowed nodes
+            if (nodes.Count == 0) return new List<object>();
+            where.Add("m.node_id IN @nodes");
+            p.Add("nodes", nodes);
+        }
+        if (s.Length >= 2)
+        {
+            where.Add("(e.employee_code LIKE @like OR CONCAT(e.first_name,' ',COALESCE(e.last_name,'')) LIKE @like)");
+            p.Add("like", Like(s));
+        }
+
+        var rows = (await c.QueryAsync($@"SELECT e.employee_id AS id, e.employee_code AS code, TRIM(CONCAT(e.first_name,' ',COALESCE(e.last_name,''))) AS name, d.name AS designation,
+                n.node_name AS place, m.node_id AS nodeId, e.department_id AS departmentId, e.designation_id AS designationId,
+                EXISTS(SELECT 1 FROM tr_request r WHERE (r.employee_id = e.employee_id OR r.employee2_id = e.employee_id) AND r.status IN ({OpenSql})) AS openRequest
+            FROM employee_master e
+            JOIN master_employee_organization_mapping m ON m.employee_id = e.employee_id AND m.is_current = 1
+            JOIN master_organization_nodes n ON n.node_id = m.node_id
+            LEFT JOIN designations d ON d.id = e.designation_id
+            WHERE {string.Join(" AND ", where)} ORDER BY e.employee_code LIMIT 25", p)).ToDictList();
+
+        foreach (var r in rows) r["path"] = await NodePathAsync(c, Convert.ToInt32(r["nodeId"]));
+        return rows;
     });
 
     // POST check - the rule results for a request that has not been submitted yet
     [HttpPost("check")]
     public Task<IActionResult> Check([FromBody] SubmitBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.Apply, "can_view", "apply for a transfer");
         var me = await ActorAsync(c);
-        var canOthers = await MenuPermAsync(c, me, NewPageRoute, "can_add");
-        await AssertMayRaiseAsync(c, me, b.TypeKey, b.EmployeeId, canOthers);
-        var prep = await PrepareAsync(c, me, b, canOthers);
+        var canOthers = await CanRaiseOthersAsync(c, me);
+        foreach (var d in b.Documents ?? new())
+            if (!string.IsNullOrWhiteSpace(d.FileName) && !IsAllowedDocumentName(d.FileName)) throw new TrException($"\"{d.FileName}\": {DocumentRule}");
+        var prep = await PrepareAsync(c, me, b, canOthers, strictFiles: false);   // files are uploaded only on submit
         var temp = new Req { EmployeeId = (int)b.EmployeeId, Employee2Id = prep.PartnerId == null ? null : (int?)prep.PartnerId.Value, CreatedBy = me.Id };
 
         object? partner = null;
@@ -234,6 +309,8 @@ public class TransferController : TransferBase
             fromPath = await NodePathAsync(c, prep.From.NodeId),
             toPath = await NodePathAsync(c, prep.ToNodeId),
             partner,
+            form = prep.Form == null ? null : new { prep.Form.FormId, prep.Form.Name },
+            formErrors = prep.FormErrors,
             window = prep.Window == null ? null : new { prep.Window.Name, ApplyTo = Dt(prep.Window.ApplyTo) }
         };
     });
@@ -242,9 +319,9 @@ public class TransferController : TransferBase
     [HttpPost]
     public Task<IActionResult> Submit([FromBody] SubmitBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.Apply, "can_view", "apply for a transfer");
         var me = await ActorAsync(c);
-        var canOthers = await MenuPermAsync(c, me, NewPageRoute, "can_add");
-        await AssertMayRaiseAsync(c, me, b.TypeKey, b.EmployeeId, canOthers);
+        var canOthers = await CanRaiseOthersAsync(c, me);
         var prep = await PrepareAsync(c, me, b, canOthers);
         var (reason, requested, docs) = ValidateSubmit(prep, b);
         return new { id = await InsertRequestAsync(c, me, prep, b, reason, requested, docs, "SUBMITTED") };
@@ -259,6 +336,7 @@ public class TransferController : TransferBase
     public Task<IActionResult> ListRequests([FromQuery] string view = "mine", [FromQuery] string? status = null, [FromQuery] string? typeKey = null,
         [FromQuery] string? search = null, [FromQuery] int page = 1, [FromQuery] int pageSize = 25) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_view", "view transfer requests");
         var me = await ActorAsync(c);
         pageSize = Math.Clamp(pageSize, 1, 100);
         page = Math.Max(page, 1);
@@ -270,7 +348,8 @@ public class TransferController : TransferBase
 
         if (view == "inbox") where.Add(inbox.Count == 0 ? "1=0" : $"r.id IN ({string.Join(",", inbox)})");
         else if (view == "all") where.Add(VisibleClause(me));
-        else where.Add("(r.created_by=@me OR r.employee_id=@me OR r.employee2_id=@me)");
+        else if (me.IsEmployee) where.Add("(r.employee_id=@me OR r.employee2_id=@me OR r.created_by=@me)");
+        else where.Add("(r.created_by=@me AND r.employee_id<>@me AND (r.employee2_id IS NULL OR r.employee2_id<>@me))");
 
         if (!string.IsNullOrWhiteSpace(status)) { where.Add("r.status=@status"); p.Add("status", status.ToUpperInvariant()); }
         if (!string.IsNullOrWhiteSpace(typeKey)) { where.Add("r.type_key=@typeKey"); p.Add("typeKey", typeKey.ToUpperInvariant()); }
@@ -293,8 +372,28 @@ public class TransferController : TransferBase
         var items = (await c.QueryAsync($@"SELECT r.id AS id, r.request_no AS requestNo, r.status AS status, r.type_key AS typeKey, ty.name AS typeName, r.window_id AS windowId,
                 r.employee_id AS employeeId, e.employee_code AS employeeCode, TRIM(CONCAT(e.first_name,' ',COALESCE(e.last_name,''))) AS employeeName,
                 TRIM(CONCAT(COALESCE(e2.first_name,''),' ',COALESCE(e2.last_name,''))) AS partnerName, fn.node_name AS fromName, tn.node_name AS toName,
-                r.requested_date AS requestedDate, r.created_at AS createdAt, r.sel_status AS selStatus, r.rank_no AS rankNo
+                r.requested_date AS requestedDate, r.created_at AS createdAt, r.sel_status AS selStatus, r.rank_no AS rankNo, r.current_step AS currentStep
             {from} ORDER BY r.id DESC LIMIT @take OFFSET @skip", p)).ToDictList();
+
+        // inbox: tell the officer what is waiting for them on each application
+        if (view == "inbox" && items.Count > 0)
+        {
+            var reqIds = items.Select(x => Convert.ToInt64(x["id"])).ToList();
+            var stepNames = (await c.QueryAsync("SELECT request_id AS rid, step_order AS o, name AS n FROM tr_request_step WHERE request_id IN @reqIds", new { reqIds }))
+                .ToDictionary(x => (Convert.ToInt64(((IDictionary<string, object>)x)["rid"]), Convert.ToInt32(((IDictionary<string, object>)x)["o"])), x => Convert.ToString(((IDictionary<string, object>)x)["n"]) ?? "");
+            foreach (var it in items)
+            {
+                var st = Convert.ToString(it["status"]);
+                it["myAction"] = st switch
+                {
+                    "PENDING" => stepNames.GetValueOrDefault((Convert.ToInt64(it["id"]), Convert.ToInt32(it["currentStep"]))) is { Length: > 0 } nme ? $"Review: {nme}" : "Review and decide",
+                    "APPROVED" => "Issue the transfer order",
+                    "ORDERED" => "Relieve the employee",
+                    "RELIEVED" => "Record the joining",
+                    _ => ""
+                };
+            }
+        }
 
         return new { total, page, pageSize, inboxCount = inbox.Count, items };
     });
@@ -303,6 +402,7 @@ public class TransferController : TransferBase
     [HttpGet("{id:long}")]
     public Task<IActionResult> GetRequest(long id) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_view", "view transfer requests");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
         var steps = await LoadStepsAsync(c, id);
@@ -319,20 +419,22 @@ public class TransferController : TransferBase
         var waiting = r.ConsentStatus == "PENDING" ? consenters.Where(x => !given.Contains(x)).ToList() : new List<long>();
 
         var now = DateTime.Now;
+        var canAct = await MenuPermAsync(c, TrMenus.List, "can_edit");   // Edit on the Transfer List menu = may act on requests (decide, order, relieve, join)
         var cur = steps.FirstOrDefault(s => s.StepOrder == r.CurrentStep);
         var actions = new List<string>();
-        if (cur != null && CanDecide(me, r, cur, steps)) actions.Add("decide");
-        if (waiting.Contains(me.Id)) actions.Add("consent");
-        var involved = r.CreatedBy == me.Id || r.EmployeeId == me.Id || r.Employee2Id == me.Id || me.Super;
+        if (canAct && cur != null && CanDecide(me, r, cur, steps)) actions.Add("decide");
+        if (me.IsEmployee && waiting.Contains(me.Id)) actions.Add("consent");
+        var involved = Involved(me, r);
         if ((r.Status is "PENDING" or "RETURNED" or "VERIFIED" or "APPROVED") && involved) actions.Add("withdraw");
-        if (r.Status == "RETURNED" && (r.CreatedBy == me.Id || me.Super)) actions.Add("resubmit");
-        if (r.Status == "APPROVED" && CanPost(me, r, steps, "order")) actions.Add("order");
-        if (r.Status == "ORDERED" && CanPost(me, r, steps, "relieve")) actions.Add("relieve");
-        if (r.Status == "RELIEVED" && CanPost(me, r, steps, "join")) actions.Add("join");
-        if (win != null && win.Status == "LIST_PUBLISHED" && win.ObjectionFrom != null && now >= win.ObjectionFrom && now <= win.ObjectionTo && r.SelStatus != null && (r.EmployeeId == me.Id || r.CreatedBy == me.Id))
+        if (r.Status == "RETURNED" && CanResubmit(me, r)) actions.Add("resubmit");
+        if (r.Status == "APPROVED" && canAct && CanPost(me, r, steps, "order")) actions.Add("order");
+        if (r.Status == "ORDERED" && canAct && CanPost(me, r, steps, "relieve")) actions.Add("relieve");
+        if (r.Status == "RELIEVED" && canAct && CanPost(me, r, steps, "join")) actions.Add("join");
+        if (win != null && win.Status == "LIST_PUBLISHED" && win.ObjectionFrom != null && now >= win.ObjectionFrom && now <= win.ObjectionTo && r.SelStatus != null && Involved(me, r))
             actions.Add("objection");
 
         var lastOrder = steps.Count == 0 ? 0 : steps.Max(s => s.StepOrder);
+        var rf = await TransferForms.LoadRequestFormAsync(c, id);
 
         return new
         {
@@ -346,18 +448,22 @@ public class TransferController : TransferBase
                 toPath = await NodePathAsync(c, r.ToNodeId),
                 department = r.ToDepartmentId == null ? null : new { from = await LookupNameAsync(c, "departments", "dep_name", r.FromDepartmentId), to = await LookupNameAsync(c, "departments", "dep_name", r.ToDepartmentId) },
                 designation = r.ToDesignationId == null ? null : new { from = await LookupNameAsync(c, "designations", "name", r.FromDesignationId), to = await LookupNameAsync(c, "designations", "name", r.ToDesignationId) },
-                requestedDate = r.RequestedDate?.ToString("yyyy-MM-dd"), r.Reason, r.ConsentStatus, needsRelaxation = r.NeedsRelaxation == 1, r.RelaxationReason, r.CurrentStep,
+                requestedDate = r.RequestedDate?.ToString("yyyy-MM-dd'T'HH:mm:ss"), r.Reason, r.ConsentStatus, needsRelaxation = r.NeedsRelaxation == 1, r.RelaxationReason, r.CurrentStep,
                 windowName = win?.Name, r.RankNo, r.SelStatus, r.SelectionNote,
                 order = r.OrderNo == null ? null : new { no = r.OrderNo, date = r.OrderDate?.ToString("yyyy-MM-dd"), fileId = r.OrderFileId, fileName = r.OrderFileName },
                 relieveDate = r.RelieveDate?.ToString("yyyy-MM-dd"), joinDate = r.JoinDate?.ToString("yyyy-MM-dd"),
                 applyAt = r.ApplyAt?.ToString("yyyy-MM-dd"), postingApplied = r.PostingApplied == 1, r.PostingError, createdAt = r.CreatedAt
             },
+            form = rf == null ? null : new { rf.Value.Schema.FormId, rf.Value.Schema.Name, fields = rf.Value.Schema.Fields, answers = rf.Value.Answers },
             consent = consentList,
             checks = (await c.QueryAsync<CheckResult>("SELECT subject AS Subject, rule_key AS RuleKey, name AS Name, strength AS Strength, state AS State, message AS Message FROM tr_request_check WHERE request_id=@id ORDER BY id", new { id })).ToList(),
-            steps = (await c.QueryAsync(@"SELECT s.step_order AS stepOrder, s.name AS name, s.action AS action, s.authority AS authority, s.role_codes AS roleCodes, s.employee_ids AS employeeIds, s.anchor AS anchor,
+            steps = (await c.QueryAsync(@"SELECT s.step_order AS stepOrder, s.name AS name, s.action AS action, s.authority AS authority, s.role_codes AS roleCodes, s.employee_ids AS employeeIds, s.anchor AS anchor, s.scope_mode AS scopeMode,
                     s.decision AS decision, s.acted_at AS actedAt, s.remarks AS remarks, TRIM(CONCAT(COALESCE(e.first_name,''),' ',COALESCE(e.last_name,''))) AS actedByName
                 FROM tr_request_step s LEFT JOIN employee_master e ON e.employee_id = s.acted_by WHERE s.request_id=@id ORDER BY s.step_order", new { id })).ToDictList(),
-            docs = (await c.QueryAsync("SELECT label AS label, file_id AS fileId, file_name AS fileName FROM tr_request_doc WHERE request_id=@id ORDER BY id", new { id })).ToDictList(),
+            docs = (await c.QueryAsync(@"SELECT d.id AS id, d.label AS label, d.file_id AS fileId, d.file_name AS fileName, d.uploaded_at AS uploadedAt,
+                    d.verify_status AS verifyStatus, d.verify_remarks AS verifyRemarks, d.verified_at AS verifiedAt,
+                    TRIM(CONCAT(COALESCE(e.first_name,''),' ',COALESCE(e.last_name,''))) AS verifiedByName
+                FROM tr_request_doc d LEFT JOIN employee_master e ON e.employee_id = d.verified_by WHERE d.request_id=@id ORDER BY d.id", new { id })).ToDictList(),
             objections = (await c.QueryAsync("SELECT id AS id, text AS text, status AS status, resolution AS resolution, created_at AS createdAt FROM tr_objection WHERE request_id=@id ORDER BY id DESC", new { id })).ToDictList(),
             log = (await c.QueryAsync(@"SELECT l.action AS action, l.logged_at AS at, l.remarks AS remarks, TRIM(CONCAT(COALESCE(e.first_name,''),' ',COALESCE(e.last_name,''))) AS byName
                 FROM tr_request_log l LEFT JOIN employee_master e ON e.employee_id = l.by_user WHERE l.request_id=@id ORDER BY l.id", new { id })).ToDictList(),
@@ -374,6 +480,7 @@ public class TransferController : TransferBase
     [HttpPost("{id:long}/decide")]
     public Task<IActionResult> Decide(long id, [FromBody] DecideBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_edit", "act on transfer requests");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
         var steps = await LoadStepsAsync(c, id);
@@ -384,9 +491,23 @@ public class TransferController : TransferBase
         var remarks = string.IsNullOrWhiteSpace(b.Remarks) ? null : b.Remarks.Trim();
         if (decision is not ("APPROVE" or "REJECT" or "RETURN")) throw new TrException("Choose approve, reject or return.");
         if (decision != "APPROVE" && (remarks == null || remarks.Length < 3)) throw new TrException("A written reason is required to reject or return a request.");
+        // approving is a declaration by the officer: the application details and the documents were checked
+        if (decision == "APPROVE" && !b.Verified) throw new TrException("Confirm that you have verified the application and its documents before approving.");
 
         var lastStep = steps.OrderBy(s => s.StepOrder).Last();
         var isLast = r.CurrentStep >= lastStep.StepOrder;
+
+        if (decision == "APPROVE")
+        {
+            var docState = (await c.QueryAsync("SELECT verify_status AS s, COUNT(*) AS n FROM tr_request_doc WHERE request_id=@id GROUP BY verify_status", new { id }))
+                .ToDictionary(x => Convert.ToString(((IDictionary<string, object>)x)["s"]) ?? "", x => Convert.ToInt32(((IDictionary<string, object>)x)["n"]));
+            if (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM tr_request_check WHERE request_id=@id AND strength='BLOCK' AND state='FAIL'", new { id }) > 0)
+                throw new TrException("A policy rule blocks this request. Return or reject it (or re-run the validation if the data was corrected).", 409);
+            if (docState.GetValueOrDefault("REJECTED") > 0)
+                throw new TrException("A document is marked as rejected. Return or reject the request, or change that document's status first.", 409);
+            if (isLast && docState.GetValueOrDefault("PENDING") > 0)
+                throw new TrException("Verify every document before the final approval.", 409);
+        }
         string? relaxReason = null;
         if (decision == "APPROVE" && isLast && r.NeedsRelaxation == 1)
         {
@@ -396,7 +517,7 @@ public class TransferController : TransferBase
             var relaxRoles = await c.QueryAsync<string?>(@"SELECT ru.relax_role_code FROM tr_request_check ch JOIN tr_rule ru ON ru.policy_id=@pid AND ru.rule_key=ch.rule_key
                 WHERE ch.request_id=@id AND ch.strength='RELAX' AND ch.state='FAIL'", new { id, pid = r.PolicyId });
             foreach (var rr in relaxRoles)
-                if (!string.IsNullOrEmpty(rr) && !me.Super && !string.Equals(rr, me.Role, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(rr) && !me.ActsAsAnyRole && !string.Equals(rr, me.Role, StringComparison.OrdinalIgnoreCase))
                     throw new TrException($"Only the {rr} role can relax this rule.", 403);
         }
 
@@ -411,7 +532,7 @@ public class TransferController : TransferBase
         var n = await c.ExecuteAsync("UPDATE tr_request SET status=@status, current_step=@next, relaxation_reason=COALESCE(@rr, relaxation_reason) WHERE id=@id AND status='PENDING' AND current_step=@cur",
             new { id, status, next, rr = relaxReason, cur = r.CurrentStep }, tx);
         if (n == 0) throw new TrException("Someone else has just acted on this request. Reload and try again.", 409);
-        await LogAsync(c, tx, id, $"{decision}:{step.Name}", me.Id, remarks ?? relaxReason);
+        await LogAsync(c, tx, id, decision, me.Id, $"Step {step.StepOrder}, {step.Name}" + (string.IsNullOrWhiteSpace(remarks ?? relaxReason) ? "" : $": {remarks ?? relaxReason}"));
 
         var link = $"/transfers/{id}";
         if (decision == "APPROVE" && !isLast)
@@ -430,16 +551,88 @@ public class TransferController : TransferBase
         return new { message = "Done.", status };
     });
 
+    // POST {id}/revalidate - the officer whose step is current re-runs the policy rules against today's data
+    [HttpPost("{id:long}/revalidate")]
+    public Task<IActionResult> Revalidate(long id) => Run(async c =>
+    {
+        await RequireMenuAsync(c, TrMenus.List, "can_edit", "validate transfer requests");
+        var me = await ActorAsync(c);
+        var r = await LoadReqAsync(c, id);
+        var steps = await LoadStepsAsync(c, id);
+        var step = steps.FirstOrDefault(s => s.StepOrder == r.CurrentStep) ?? throw new TrException("This request has no current step.", 409);
+        if (!CanDecide(me, r, step, steps)) throw new TrException("Only the officer whose approval step is current can validate the request.", 403);
+
+        var type = await TypeOfAsync(c, r);
+        var cat = r.CategoryKey == null ? null : await c.QueryFirstOrDefaultAsync<CatRow>($"SELECT {CatCols} FROM tr_category WHERE policy_id=@p AND category_key=@k", new { p = r.PolicyId, k = r.CategoryKey });
+        var map = await CurrentMappingAsync(c, r.EmployeeId) ?? throw new TrException("The employee has no current organization assignment.", 409);
+        var checks = await EvaluateAsync(c, r.PolicyId, r.EmployeeId, r.TypeKey, r.CategoryKey, map.EffectiveFrom, r.Employee2Id, 1);
+        if (r.Employee2Id != null)
+        {
+            var pm = await CurrentMappingAsync(c, r.Employee2Id.Value);
+            if (pm != null) checks.AddRange(await EvaluateAsync(c, r.PolicyId, r.Employee2Id.Value, r.TypeKey, r.CategoryKey, pm.EffectiveFrom, null, 2));
+        }
+        if (type != null && type.VacancyCheck != "NONE" && type.ProcMode == "INDIVIDUAL")
+            checks.Add(await VacancyCheckAsync(c, type.VacancyCheck, cat, r.ToNodeId, r.ToDesignationId ?? r.FromDesignationId, id));
+
+        var blocked = checks.Any(x => x.Strength == "BLOCK" && x.State == "FAIL");
+        var relax = checks.Any(x => x.Strength == "RELAX" && x.State == "FAIL");
+
+        using var tx = c.BeginTransaction();
+        await c.ExecuteAsync("DELETE FROM tr_request_check WHERE request_id=@id", new { id }, tx);
+        foreach (var ch in checks)
+            await c.ExecuteAsync("INSERT INTO tr_request_check (request_id, subject, rule_key, name, strength, state, message) VALUES (@id,@sub,@k,@n,@s,@st,@m)",
+                new { id, sub = ch.Subject, k = ch.RuleKey, n = ch.Name, s = ch.Strength, st = ch.State, m = ch.Message }, tx);
+        await c.ExecuteAsync("UPDATE tr_request SET needs_relaxation=@relax WHERE id=@id", new { id, relax = relax ? 1 : 0 }, tx);
+        await LogAsync(c, tx, id, "REVALIDATED", me.Id, blocked ? "A rule blocks the request" : relax ? "Needs relaxation" : "Passed");
+        tx.Commit();
+        return new { message = blocked ? "Validation done: a policy rule now blocks this request." : relax ? "Validation done: some rules need relaxation." : "Validation done: all rules passed.", blocked, needsRelaxation = relax };
+    });
+
+    // POST {id}/docs/{docId}/verify - the officer whose approval step is current marks a document Verified or Rejected (or back to Pending)
+    [HttpPost("{id:long}/docs/{docId:long}/verify")]
+    public Task<IActionResult> VerifyDoc(long id, long docId, [FromBody] DocVerifyBody b) => Run(async c =>
+    {
+        await RequireMenuAsync(c, TrMenus.List, "can_edit", "verify documents");
+        var me = await ActorAsync(c);
+        var r = await LoadReqAsync(c, id);
+        var steps = await LoadStepsAsync(c, id);
+        var step = steps.FirstOrDefault(s => s.StepOrder == r.CurrentStep) ?? throw new TrException("This request has no current step.", 409);
+        if (!CanDecide(me, r, step, steps)) throw new TrException("Only the officer whose approval step is current can verify the documents.", 403);
+
+        var status = (b?.Status ?? "").ToUpperInvariant();
+        if (status is not ("VERIFIED" or "REJECTED" or "PENDING")) throw new TrException("Choose verified, rejected or pending.");
+        var remarks = string.IsNullOrWhiteSpace(b?.Remarks) ? null : b!.Remarks!.Trim();
+        if (status == "REJECTED" && (remarks == null || remarks.Length < 3)) throw new TrException("Write why the document is rejected (for example: not original, unreadable, wrong document).");
+        if (remarks is { Length: > 500 }) throw new TrException("The remarks are too long (500 characters).");
+
+        var doc = await c.QueryFirstOrDefaultAsync("SELECT label, verify_status FROM tr_request_doc WHERE id=@docId AND request_id=@id", new { docId, id }) as IDictionary<string, object>
+            ?? throw new TrException("Document not found.", 404);
+        if (Convert.ToString(doc["verify_status"]) == "SUPERSEDED") throw new TrException("This document was replaced and can no longer be reviewed.", 409);
+        var label = Convert.ToString(doc["label"]) ?? "Document";
+
+        using var tx = c.BeginTransaction();
+        if (status == "PENDING")
+            await c.ExecuteAsync("UPDATE tr_request_doc SET verify_status='PENDING', verify_remarks=NULL, verified_by=NULL, verified_at=NULL WHERE id=@docId", new { docId }, tx);
+        else
+            await c.ExecuteAsync("UPDATE tr_request_doc SET verify_status=@status, verify_remarks=@remarks, verified_by=@by, verified_at=NOW() WHERE id=@docId", new { docId, status, remarks, by = me.Id }, tx);
+        await LogAsync(c, tx, id, $"DOC_{status}", me.Id, label + (remarks == null ? "" : $": {remarks}"));
+        if (status == "REJECTED")
+            await NotifyAsync(c, tx, Parties(r), "A document of your transfer request was rejected", $"{r.RequestNo}: {label} — {remarks}", $"/transfers/{id}");
+        tx.Commit();
+        return new { message = status == "VERIFIED" ? "Document verified." : status == "REJECTED" ? "Document rejected." : "Document set back to pending." };
+    });
+
     // POST {id}/consent - each required employee accepts or declines
     [HttpPost("{id:long}/consent")]
     public Task<IActionResult> Consent(long id, [FromBody] ConsentBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_view", "respond to transfer requests");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
         var type = await TypeOfAsync(c, r);
         var need = RequiredConsenters(r, type);
         var given = await GivenConsentsAsync(c, id);
-        if (r.ConsentStatus != "PENDING" || !need.Contains(me.Id) || given.Contains(me.Id))
+        if (r.ConsentStatus != "PENDING" || !me.IsEmployee || !need.Contains(me.Id) || given.Contains(me.Id))
             throw new TrException("There is no consent waiting from you on this request.", 403);
 
         using var tx = c.BeginTransaction();
@@ -468,9 +661,10 @@ public class TransferController : TransferBase
     [HttpPost("{id:long}/withdraw")]
     public Task<IActionResult> Withdraw(long id, [FromBody] RemarksBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_view", "withdraw transfer requests");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
-        var involved = r.CreatedBy == me.Id || r.EmployeeId == me.Id || r.Employee2Id == me.Id || me.Super;
+        var involved = Involved(me, r);
         if (!(r.Status is "PENDING" or "RETURNED" or "VERIFIED" or "APPROVED") || !involved) throw new TrException("This request cannot be withdrawn.", 403);
 
         using var tx = c.BeginTransaction();
@@ -485,9 +679,10 @@ public class TransferController : TransferBase
     [HttpPost("{id:long}/resubmit")]
     public Task<IActionResult> Resubmit(long id, [FromBody] ResubmitBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_view", "resubmit transfer requests");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
-        if (r.Status != "RETURNED" || !(r.CreatedBy == me.Id || me.Super)) throw new TrException("This request cannot be resubmitted.", 403);
+        if (r.Status != "RETURNED" || !CanResubmit(me, r)) throw new TrException("This request cannot be resubmitted.", 403);
 
         var type = await TypeOfAsync(c, r);
         var reason = string.IsNullOrWhiteSpace(b?.Reason) ? r.Reason : b!.Reason!.Trim();
@@ -497,15 +692,17 @@ public class TransferController : TransferBase
         var cat = r.CategoryKey == null ? null : await c.QueryFirstOrDefaultAsync<CatRow>($"SELECT {CatCols} FROM tr_category WHERE policy_id=@p AND category_key=@k", new { p = r.PolicyId, k = r.CategoryKey });
         if (cat?.DocLabel is { Length: > 0 } need)
         {
-            var have = await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM tr_request_doc WHERE request_id=@id AND LOWER(label)=LOWER(@need)", new { id, need });
+            var have = await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM tr_request_doc WHERE request_id=@id AND LOWER(label)=LOWER(@need) AND verify_status NOT IN ('REJECTED','SUPERSEDED')", new { id, need });
             if (have == 0 && !docs.Any(d => string.Equals(d.Label, need, StringComparison.OrdinalIgnoreCase))) throw new TrException($"Attach the required document: {need}.");
         }
 
         if (r.WindowId != null)
         {
             var w = await WindowOfAsync(c, r.WindowId);
-            if (w == null || w.Status != "PUBLISHED" || DateTime.Now > w.ApplyTo) throw new TrException("The application period of this window has ended.", 409);
+            //if (w == null || w.Status != "PUBLISHED" || DateTime.Now > w.ApplyTo) throw new TrException("The application period of this window has ended.", 409);
+            if (w == null || w.Status != "PUBLISHED") throw new TrException("The application period of this window has ended.", 409);
         }
+
 
         var map = await CurrentMappingAsync(c, r.EmployeeId) ?? throw new TrException("The employee has no current organization assignment.", 409);
         var checks = await EvaluateAsync(c, r.PolicyId, r.EmployeeId, r.TypeKey, r.CategoryKey, map.EffectiveFrom, r.Employee2Id, 1);
@@ -518,13 +715,29 @@ public class TransferController : TransferBase
             checks.Add(await VacancyCheckAsync(c, type.VacancyCheck, cat, r.ToNodeId, r.ToDesignationId ?? r.FromDesignationId, id));
         if (checks.Any(x => x.Strength == "BLOCK" && x.State == "FAIL")) throw new TrException("This transfer cannot continue. See the rules that failed.", 422, checks);
 
+        // the form the request was submitted with (snapshot); new answers are checked against that same snapshot
+        var rf = await TransferForms.LoadRequestFormAsync(c, id);
+        Dictionary<string, object?>? newAnswers = null;
+        if (rf != null && b?.Answers != null)
+        {
+            var (clean, errs) = TransferForms.Validate(rf.Value.Schema, b.Answers, true);
+            if (errs.Count > 0) throw new TrException("Please complete the request form: " + errs[0].Message, 422, new { formErrors = errs });
+            newAnswers = clean;
+        }
+
+        var rejectedDocs = await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM tr_request_doc WHERE request_id=@id AND verify_status='REJECTED'", new { id });
+        if (rejectedDocs > 0 && docs.Count == 0 && newAnswers == null)
+            throw new TrException($"{rejectedDocs} document(s) were rejected. Attach the replacement document(s) before resubmitting.");
+
         using var tx = c.BeginTransaction();
         await c.ExecuteAsync("DELETE FROM tr_request_check WHERE request_id=@id", new { id }, tx);
+        await c.ExecuteAsync("UPDATE tr_request_doc SET verify_status='SUPERSEDED' WHERE request_id=@id AND verify_status='REJECTED'", new { id }, tx);   // replaced by the new documents
         foreach (var ch in checks)
             await c.ExecuteAsync("INSERT INTO tr_request_check (request_id, subject, rule_key, name, strength, state, message) VALUES (@id,@sub,@k,@n,@s,@st,@m)",
                 new { id, sub = ch.Subject, k = ch.RuleKey, n = ch.Name, s = ch.Strength, st = ch.State, m = ch.Message }, tx);
         foreach (var d in docs)
             await c.ExecuteAsync("INSERT INTO tr_request_doc (request_id, label, file_id, file_name, uploaded_by) VALUES (@id,@l,@f,@n,@by)", new { id, l = d.Label.Trim(), f = d.FileId, n = d.FileName.Trim(), by = me.Id }, tx);
+        if (newAnswers != null) await TransferForms.ReplaceAnswersAsync(c, tx, id, rf!.Value.Schema, newAnswers, me.Id);
         await c.ExecuteAsync("UPDATE tr_request_step SET decision=NULL, acted_by=NULL, acted_at=NULL, remarks=NULL WHERE request_id=@id", new { id }, tx);
         await c.ExecuteAsync("UPDATE tr_request SET reason=@reason, status='PENDING', current_step=1, needs_relaxation=@relax, relaxation_reason=NULL WHERE id=@id",
             new { id, reason, relax = checks.Any(x => x.Strength == "RELAX" && x.State == "FAIL") ? 1 : 0 }, tx);
@@ -561,6 +774,7 @@ public class TransferController : TransferBase
         if (no.Length is 0 or > 60) throw new TrException("Enter the order number.");
         var date = ReqDate(orderDate, "The order date");
         if (!string.IsNullOrEmpty(fileId) && !FileIdRx.IsMatch(fileId)) throw new TrException("The order document was not uploaded properly.");
+        if (!string.IsNullOrEmpty(fileId) && !IsAllowedDocumentName(fileName)) throw new TrException(DocumentRule);
         return (no, date, string.IsNullOrEmpty(fileId) ? null : fileId, string.IsNullOrEmpty(fileId) ? null : fileName?.Trim());
     }
 
@@ -577,6 +791,7 @@ public class TransferController : TransferBase
     [HttpPost("{id:long}/order")]
     public Task<IActionResult> IssueOrder(long id, [FromBody] OrderBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_edit", "issue transfer orders");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
         var steps = await LoadStepsAsync(c, id);
@@ -594,6 +809,7 @@ public class TransferController : TransferBase
     [HttpPost("bulk-order")]
     public Task<IActionResult> BulkOrder([FromBody] BulkOrderBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_edit", "issue transfer orders");
         var me = await ActorAsync(c);
         var ids = (b.Ids ?? new()).Distinct().ToList();
         if (ids.Count is 0 or > 500) throw new TrException("Select between 1 and 500 requests.");
@@ -627,6 +843,7 @@ public class TransferController : TransferBase
     [HttpPost("{id:long}/relieve")]
     public Task<IActionResult> Relieve(long id, [FromBody] DateBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_edit", "relieve employees");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
         var steps = await LoadStepsAsync(c, id);
@@ -653,6 +870,7 @@ public class TransferController : TransferBase
     [HttpPost("{id:long}/join")]
     public Task<IActionResult> Join(long id, [FromBody] DateBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_edit", "record joining");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
         var steps = await LoadStepsAsync(c, id);
@@ -677,9 +895,10 @@ public class TransferController : TransferBase
     [HttpPost("{id:long}/objection")]
     public Task<IActionResult> Objection(long id, [FromBody] ObjectionBody b) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_view", "raise objections");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
-        if (r.WindowId == null || r.SelStatus == null || !(r.EmployeeId == me.Id || r.CreatedBy == me.Id)) throw new TrException("You cannot raise an objection on this request.", 403);
+        if (r.WindowId == null || r.SelStatus == null || !Involved(me, r)) throw new TrException("You cannot raise an objection on this request.", 403);
 
         var w = await WindowOfAsync(c, r.WindowId);
         var now = DateTime.Now;
@@ -700,6 +919,7 @@ public class TransferController : TransferBase
     [HttpGet("{id:long}/files/{fileId}/link")]
     public Task<IActionResult> FileLink(long id, string fileId, [FromQuery] bool download = false) => Run(async c =>
     {
+        await RequireMenuAsync(c, TrMenus.List, "can_view", "view transfer requests");
         var me = await ActorAsync(c);
         var r = await LoadReqAsync(c, id);
         if (!CanView(me, r, await LoadStepsAsync(c, id))) throw new TrException("You do not have access to this request.", 403);
@@ -725,7 +945,8 @@ public class TransferController : TransferBase
     public Task<IActionResult> Rotation() => Run(async c =>
     {
         var me = await ActorAsync(c);
-        await RequireMenuAsync(c, me, RotationRoute, "can_view", "see the rotation list");
+        if (me.IsEmployee) throw new TrException("The rotation list is for management logins. Switch to your management account.", 403);
+        await RequireMenuAsync(c, TrMenus.Rotation, "can_view", "see the rotation list");
 
         var policy = await c.QueryFirstOrDefaultAsync<PolicyRow>($"SELECT {PolicyCols} FROM tr_policy WHERE status='ACTIVE' ORDER BY id DESC LIMIT 1");
         if (policy == null) return new { policy = (object?)null };
@@ -767,14 +988,14 @@ public class TransferController : TransferBase
             }
         }
 
-        var (rInits, rRoleSql) = RaiseFilter(me, true);
+        var rInits = TypeInits("MANAGEMENT");
 
         return new
         {
             policy = new { policy.Id, policy.Name },
-            canRaise = await MenuPermAsync(c, me, RotationRoute, "can_add"),
+            canRaise = await MenuPermAsync(c, TrMenus.Rotation, "can_add"),
             rows = result.Values.OrderByDescending(x => ((dynamic)x).overdue).ThenByDescending(x => ((dynamic)x).months).ToList(),
-            types = (await c.QueryAsync($"SELECT type_key AS typeKey, name AS name, dept_change AS deptChange, desig_change AS desigChange FROM tr_type WHERE policy_id=@id AND proc_mode='INDIVIDUAL' AND is_enabled=1 AND needs_category=0 AND initiated_by IN @inits{rRoleSql}", new { id = policy.Id, inits = rInits, role = me.Role })).ToDictList(),
+            types = (await c.QueryAsync("SELECT type_key AS typeKey, name AS name, dept_change AS deptChange, desig_change AS desigChange FROM tr_type WHERE policy_id=@id AND proc_mode='INDIVIDUAL' AND is_enabled=1 AND needs_category=0 AND form_id IS NULL AND initiated_by IN @inits", new { id = policy.Id, inits = rInits })).ToDictList(),
             departments = (await c.QueryAsync("SELECT id AS id, dep_name AS name FROM departments WHERE active=1 ORDER BY sequence, dep_name")).ToDictList(),
             designations = (await c.QueryAsync("SELECT id AS id, name AS name FROM designations WHERE active=1 ORDER BY sequence, name")).ToDictList(),
             destinations = await DataScope.OrgLookupsAsync(c, new DataScopeInfo { Unrestricted = true })
@@ -786,7 +1007,8 @@ public class TransferController : TransferBase
     public Task<IActionResult> RotationTransfer([FromBody] RotationBody b) => Run(async c =>
     {
         var me = await ActorAsync(c);
-        await RequireMenuAsync(c, me, RotationRoute, "can_add", "raise transfers from the rotation list");
+        if (me.IsEmployee) throw new TrException("An employee login cannot raise transfers from the rotation list.", 403);
+        await RequireMenuAsync(c, TrMenus.Rotation, "can_add", "raise transfers from the rotation list");
 
         var items = (b.Items ?? new()).DistinctBy(x => x.EmployeeId).ToList();
         if (items.Count is 0 or > 200) throw new TrException("Select between 1 and 200 employees.");
@@ -799,7 +1021,6 @@ public class TransferController : TransferBase
         {
             try
             {
-                await AssertMayRaiseAsync(c, me, b.TypeKey, it.EmployeeId, true);
                 var body = new SubmitBody { EmployeeId = it.EmployeeId, TypeKey = b.TypeKey, ToNodeId = it.ToNodeId, ToDepartmentId = b.ToDepartmentId, ToDesignationId = b.ToDesignationId, Reason = reason };
                 var prep = await PrepareAsync(c, me, body, true);
                 if (prep.Type.ProcMode != "INDIVIDUAL" || prep.Type.NeedsCategory == 1) throw new TrException("This transfer type cannot be used for bulk rotation.");

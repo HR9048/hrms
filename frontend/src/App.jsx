@@ -32,8 +32,9 @@ import TransferWindows from './pages/Transfers/TransferWindows.jsx';
 import TransferVacancy from './pages/Transfers/TransferVacancy.jsx';
 import TransferList from "./pages/Transfers/Transferlist.jsx";
 import TransferNew from "./pages/Transfers/TransferNew.jsx";
-import TransferDetail from "./pages/Transfers/Transferdetail.jsx";
+import TransferDetail from "./pages/Transfers/TransferDetail.jsx";
 import TransferRotation from "./pages/Transfers/Transferrotation.jsx";
+import TransferDashboard from "./pages/Transfers/TransferDashboard.jsx";
 
 import RateLimitTest from './pages/RateLimitTest.jsx';
 
@@ -89,6 +90,7 @@ export default function App() {
         <Route path="transfers/new" element={<ProtectedRoute><TransferNew /></ProtectedRoute>} />
         <Route path="transfers/:id" element={<ProtectedRoute><TransferDetail /></ProtectedRoute>} />
         <Route path="transfers/rotation" element={<ProtectedRoute><TransferRotation /></ProtectedRoute>} />
+        <Route path="transfers/dashboard" element={<ProtectedRoute><TransferDashboard /></ProtectedRoute>} />
 
         <Route path="admin/access-test" element={<AccessTest />} />
         <Route path="file-upload" element={<FileUpload />} />

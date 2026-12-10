@@ -57,19 +57,32 @@ public class FilesController : ControllerBase
             return BadRequest(new { message = "type must be 'public' or 'secure'." });
 
         if (!string.IsNullOrEmpty(category) && !IsSafeCategory(category))
-            return BadRequest(new { message = "category can only contain letters, numbers, hyphens and underscores." });
+            return BadRequest(new { message = "category can only contain letters, numbers, hyphens and underscores; a sub-folder is written parent/child (for example transfer_docs/2026)." });
 
-        if (file.Length > _options.MaxFileSizeBytes)
-            return BadRequest(new { message = $"File exceeds the {_options.MaxFileSizeBytes / 1024 / 1024} MB limit." });
+        // some folders have their own rules (for example transfer_docs: images and PDF only, and the content is checked)
+        var rule = RuleFor(category);
+        var ruleExts = rule != null && rule.AllowedExtensions.Length > 0 ? rule.AllowedExtensions : null;
+        var maxBytes = rule != null && rule.MaxFileSizeBytes > 0 ? rule.MaxFileSizeBytes : _options.MaxFileSizeBytes;
+
+        if (file.Length > maxBytes)
+            return BadRequest(new { message = $"File exceeds the {maxBytes / 1024 / 1024} MB limit." });
 
         var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
-        if (!_options.AllowedExtensions.Contains(ext))
-            return BadRequest(new { message = $"File type '{ext}' is not allowed." });
+        var allowed = ruleExts ?? _options.AllowedExtensions;
+        if (!allowed.Contains(ext))
+            return BadRequest(new { message = ruleExts != null ? $"Only {string.Join(", ", allowed)} files are allowed in this folder." : $"File type '{ext}' is not allowed." });
+
+        if (rule != null && rule.VerifyContent && !await ContentMatchesAsync(file, ext))
+            return BadRequest(new { message = "The file content does not match its type. Upload a genuine PDF or image." });
 
         var fileId = Guid.NewGuid().ToString("N");
         var storedFileName = fileId + ext;
 
-        var folder = string.IsNullOrEmpty(category) ? RootFor(type) : Path.Combine(RootFor(type), category);
+        // the folder (and every missing parent, e.g. private/transfer_docs/2026) is created here when it does not exist yet
+        var root = RootFor(type);
+        var folder = string.IsNullOrEmpty(category) ? root : Path.GetFullPath(Path.Combine(root, category));
+        if (!folder.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            return BadRequest(new { message = "Invalid folder." });
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, storedFileName);
 
@@ -222,10 +235,41 @@ public class FilesController : ControllerBase
         fileId.Length == 32 &&
         fileId.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
 
-    // Letters, numbers, hyphens, underscores only - no "..", "/" or "\",
-    // so a category can never be used to write/read outside its own root.
-    private static bool IsSafeCategory(string category) =>
-        category.Length <= 50 && category.All(c => char.IsLetterOrDigit(c) || c is '-' or '_');
+    // Each folder name: letters, numbers, hyphens, underscores only. A sub-folder is written parent/child
+    // (up to 4 levels, e.g. transfer_docs/2026). No "..", no "\", no empty parts, so a category can never be used
+    // to write/read outside its own root.
+    private static bool IsSafeCategory(string category)
+    {
+        if (category.Length > 100) return false;
+        var parts = category.Split('/');
+        return parts.Length <= 4 && parts.All(p => p.Length is > 0 and <= 50 && p.All(c => char.IsLetterOrDigit(c) || c is '-' or '_'));
+    }
+
+    // per-folder rules from appsettings (FileStorage:CategoryRules): the folder itself or anything below it
+    private CategoryRule? RuleFor(string? category)
+    {
+        if (string.IsNullOrEmpty(category)) return null;
+        return _options.CategoryRules.FirstOrDefault(r =>
+            category.Equals(r.Prefix, StringComparison.OrdinalIgnoreCase) || category.StartsWith(r.Prefix + "/", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // the first bytes of the file must really be what the extension says (PDF / JPEG / PNG / GIF / WEBP)
+    private static async Task<bool> ContentMatchesAsync(IFormFile file, string ext)
+    {
+        var head = new byte[12];
+        int n;
+        await using (var st = file.OpenReadStream()) n = await st.ReadAsync(head, 0, head.Length);
+        if (n < 4) return false;
+        return ext switch
+        {
+            ".pdf" => head[0] == 0x25 && head[1] == 0x50 && head[2] == 0x44 && head[3] == 0x46,
+            ".jpg" or ".jpeg" => head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF,
+            ".png" => head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47,
+            ".gif" => head[0] == 0x47 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x38,
+            ".webp" => n >= 12 && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50,
+            _ => true
+        };
+    }
 
     private static bool IsSafeStoredFileName(string storedFileName)
     {

@@ -20,7 +20,7 @@ public class FilesProxyController : ControllerBase
 
     // POST /api/files/upload?type=public|secure&category=employee-docs
     [HttpPost("upload")]
-    [RequestSizeLimit(50_000_000)]
+    [RequestSizeLimit(10_000_000)] // 10 MB max
     public async Task<IActionResult> Upload(IFormFile? file, [FromQuery] string type = "secure", [FromQuery] string? category = null)
     {
         if (file == null || file.Length == 0)

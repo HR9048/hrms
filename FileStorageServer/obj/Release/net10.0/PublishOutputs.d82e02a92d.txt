@@ -1,5 +1,10 @@
 C:\inetpub\FileStorageServer\FileStorageServer.exe
+C:\inetpub\FileStorageServer\publish\web.config
 C:\inetpub\FileStorageServer\appsettings.json
+C:\inetpub\FileStorageServer\publish\appsettings.json
+C:\inetpub\FileStorageServer\publish\FileStorageServer.deps.json
+C:\inetpub\FileStorageServer\publish\FileStorageServer.runtimeconfig.json
+C:\inetpub\FileStorageServer\publish\FileStorageServer.staticwebassets.endpoints.json
 C:\inetpub\FileStorageServer\FileStorageServer.dll
 C:\inetpub\FileStorageServer\FileStorageServer.deps.json
 C:\inetpub\FileStorageServer\FileStorageServer.runtimeconfig.json

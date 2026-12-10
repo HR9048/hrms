@@ -20,17 +20,17 @@ public class TrException : Exception
 
 // ---------------------------------------------------------------- rows
 public class PolicyRow { public int Id { get; set; } public string Name { get; set; } = ""; public int Version { get; set; } public string Status { get; set; } = "DRAFT"; public DateTime? EffectiveFrom { get; set; } public string? Notes { get; set; } }
-public class TypeRow { public string TypeKey { get; set; } = ""; public string Name { get; set; } = ""; public string ProcMode { get; set; } = "INDIVIDUAL"; public string InitiatedBy { get; set; } = "MANAGEMENT"; public int NeedsConsent { get; set; } public int NeedsCategory { get; set; } public string VacancyCheck { get; set; } = "NONE"; public string DeptChange { get; set; } = "NONE"; public string DesigChange { get; set; } = "NONE"; public string SeniorityEffect { get; set; } = "RETAIN"; public string ApplyOn { get; set; } = "JOINING"; public int IsEnabled { get; set; } }
-public class CatRow { public string CategoryKey { get; set; } = ""; public string Name { get; set; } = ""; public int PriorityRank { get; set; } public string? DocLabel { get; set; } public int WaivesVacancy { get; set; } public int IsEnabled { get; set; } }
+public class TypeRow { public string TypeKey { get; set; } = ""; public string Name { get; set; } = ""; public string ProcMode { get; set; } = "INDIVIDUAL"; public string InitiatedBy { get; set; } = "MANAGEMENT"; public int NeedsConsent { get; set; } public int NeedsCategory { get; set; } public string VacancyCheck { get; set; } = "NONE"; public string DeptChange { get; set; } = "NONE"; public string DesigChange { get; set; } = "NONE"; public string SeniorityEffect { get; set; } = "RETAIN"; public string ApplyOn { get; set; } = "JOINING"; public int IsEnabled { get; set; } public int? FormId { get; set; } }
+public class CatRow { public string CategoryKey { get; set; } = ""; public string Name { get; set; } = ""; public int PriorityRank { get; set; } public string? DocLabel { get; set; } public int WaivesVacancy { get; set; } public int IsEnabled { get; set; } public int? FormId { get; set; } }
 public class RuleRow { public string RuleKey { get; set; } = ""; public string Name { get; set; } = ""; public string RuleKind { get; set; } = ""; public string? ParamsJson { get; set; } public string AppliesTypes { get; set; } = "*"; public string? ExemptCategories { get; set; } public string Strength { get; set; } = "WARN"; public string? RelaxRoleCode { get; set; } public int IsEnabled { get; set; } }
-public class StepRow { public long Id { get; set; } public long RequestId { get; set; } public string TypeKey { get; set; } = ""; public int StepOrder { get; set; } public string Name { get; set; } = ""; public string Action { get; set; } = ""; public string Authority { get; set; } = "ROLE"; public string? RoleCodes { get; set; } public string? EmployeeIds { get; set; } public string Anchor { get; set; } = "EITHER"; public string? Decision { get; set; } public long? ActedBy { get; set; } public DateTime? ActedAt { get; set; } public string? Remarks { get; set; } }
+public class StepRow { public long Id { get; set; } public long RequestId { get; set; } public string TypeKey { get; set; } = ""; public int StepOrder { get; set; } public string Name { get; set; } = ""; public string Action { get; set; } = ""; public string Authority { get; set; } = "ROLE"; public string? RoleCodes { get; set; } public string? EmployeeIds { get; set; } public string Anchor { get; set; } = "EITHER"; public string ScopeMode { get; set; } = "SELF_OR_HIGHER"; public string? Decision { get; set; } public long? ActedBy { get; set; } public DateTime? ActedAt { get; set; } public string? Remarks { get; set; } }
 public class CheckResult { public int Subject { get; set; } = 1; public string RuleKey { get; set; } = ""; public string Name { get; set; } = ""; public string Strength { get; set; } = "WARN"; public string State { get; set; } = "PASS"; public string? Message { get; set; } }
 public class Mapping { public int MappingId { get; set; } public int OrganizationId { get; set; } public int NodeId { get; set; } public DateTime EffectiveFrom { get; set; } }
 public class WindowRow
 {
     public int Id { get; set; } public int PolicyId { get; set; } public string TypeKey { get; set; } = ""; public string Name { get; set; } = ""; public int? ScopeNodeId { get; set; }
     public DateTime ApplyFrom { get; set; } public DateTime ApplyTo { get; set; } public DateTime? ObjectionFrom { get; set; } public DateTime? ObjectionTo { get; set; } public DateTime? OrdersFrom { get; set; }
-    public DateTime? EffectiveOn { get; set; } public int? TotalSeats { get; set; } public string? GeneralCategory { get; set; } public int OverflowToGeneral { get; set; } public string Status { get; set; } = "DRAFT";
+    public DateTime? EffectiveOn { get; set; } public int? TotalSeats { get; set; } public string? GeneralCategory { get; set; } public int OverflowToGeneral { get; set; } public string Status { get; set; } = "DRAFT"; public int? FormId { get; set; }
 }
 public class Req
 {
@@ -49,12 +49,14 @@ public class Req
 public class Actor
 {
     public long Id { get; init; }
-    public string? Role { get; init; }
-    public bool Super { get; init; }
+    public string? Role { get; init; }      // role code: used only to match approval-step roleCodes (workflow assignment)
+    public int RoleId { get; init; }        // role id: used for menu permissions
+    public bool IsEmployee { get; init; }   // the selected account is the employee's own (EMPLOYEE) login: only employee-related data and actions
+    public bool ActsAsAnyRole { get; init; } // database flag (tr_workflow_any_role): may act in any role's approval step
     public DataScopeInfo Scope { get; init; } = new();
 }
 
-public record DocInput(string Label, string FileId, string FileName);
+public record DocInput(string? Label, string? FileId, string? FileName);   // nullable: "Check eligibility" sends the document names before any file is uploaded
 
 public class SubmitBody
 {
@@ -69,6 +71,7 @@ public class SubmitBody
     public string? RequestedDate { get; set; }
     public string? Reason { get; set; }
     public List<DocInput>? Documents { get; set; }
+    public Dictionary<string, JsonElement>? Answers { get; set; }   // answers of the dynamic request form, by field key
 }
 
 public class Prep
@@ -87,6 +90,9 @@ public class Prep
     public WindowRow? Window { get; set; }
     public List<CheckResult> Checks { get; set; } = new();
     public List<StepRow> Steps { get; set; } = new();
+    public FormSchema? Form { get; set; }
+    public Dictionary<string, object?> Answers { get; set; } = new();
+    public List<FormError> FormErrors { get; set; } = new();
     public bool Blocked => Checks.Any(x => x.Strength == "BLOCK" && x.State == "FAIL");
     public bool NeedsRelaxation => Checks.Any(x => x.Strength == "RELAX" && x.State == "FAIL");
 }
@@ -96,15 +102,31 @@ public static class TransferCore
 {
     public static readonly Regex FileIdRx = new("^[0-9a-f]{32}$", RegexOptions.Compiled);
     public static readonly Regex IdentRx = new("^[A-Za-z0-9_]{1,64}$", RegexOptions.Compiled);
+    // Classifies the LOGIN (not the access): the account whose role code is EMPLOYEE is the employee's own self-service login.
+    // Every other account of the same person (HR, Manager, ...) is a management login. What each may do still comes from menu permissions.
+    public const string EmployeeRoleCode = "EMPLOYEE";
+
+    // Transfer documents: images and PDF only
+    public static readonly string[] DocumentExtensions = { "pdf", "jpg", "jpeg", "png", "gif", "webp" };
+    public const string DocumentRule = "Only PDF and image files (pdf, jpg, jpeg, png, gif, webp) are allowed.";
+
+    public static bool IsAllowedDocumentName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 255) return false;
+        if (name.IndexOfAny(new[] { '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0' }) >= 0 || name.Contains("..")) return false;
+        var ext = Path.GetExtension(name).TrimStart('.').ToLowerInvariant();
+        return DocumentExtensions.Contains(ext);
+    }
+
     public const string OpenSql = "'PENDING','RETURNED','VERIFIED','APPROVED','ORDERED','RELIEVED'";
 
     public const string PolicyCols = "id AS Id, name AS Name, version AS Version, status AS Status, effective_from AS EffectiveFrom, notes AS Notes";
-    public const string TypeCols = "type_key AS TypeKey, name AS Name, proc_mode AS ProcMode, initiated_by AS InitiatedBy, needs_consent AS NeedsConsent, needs_category AS NeedsCategory, vacancy_check AS VacancyCheck, dept_change AS DeptChange, desig_change AS DesigChange, seniority_effect AS SeniorityEffect, apply_on AS ApplyOn, is_enabled AS IsEnabled";
-    public const string CatCols = "category_key AS CategoryKey, name AS Name, priority_rank AS PriorityRank, doc_label AS DocLabel, waives_vacancy AS WaivesVacancy, is_enabled AS IsEnabled";
+    public const string TypeCols = "type_key AS TypeKey, name AS Name, proc_mode AS ProcMode, initiated_by AS InitiatedBy, needs_consent AS NeedsConsent, needs_category AS NeedsCategory, vacancy_check AS VacancyCheck, dept_change AS DeptChange, desig_change AS DesigChange, seniority_effect AS SeniorityEffect, apply_on AS ApplyOn, is_enabled AS IsEnabled, form_id AS FormId";
+    public const string CatCols = "category_key AS CategoryKey, name AS Name, priority_rank AS PriorityRank, doc_label AS DocLabel, waives_vacancy AS WaivesVacancy, is_enabled AS IsEnabled, form_id AS FormId";
     public const string RuleCols = "rule_key AS RuleKey, name AS Name, rule_kind AS RuleKind, params_json AS ParamsJson, applies_types AS AppliesTypes, exempt_categories AS ExemptCategories, strength AS Strength, relax_role_code AS RelaxRoleCode, is_enabled AS IsEnabled";
-    public const string PStepCols = "id AS Id, type_key AS TypeKey, step_order AS StepOrder, name AS Name, action AS Action, authority AS Authority, role_codes AS RoleCodes, employee_ids AS EmployeeIds, anchor AS Anchor";
-    public const string RStepCols = "id AS Id, request_id AS RequestId, step_order AS StepOrder, name AS Name, action AS Action, authority AS Authority, role_codes AS RoleCodes, employee_ids AS EmployeeIds, anchor AS Anchor, decision AS Decision, acted_by AS ActedBy, acted_at AS ActedAt, remarks AS Remarks";
-    public const string WindowCols = "id AS Id, policy_id AS PolicyId, type_key AS TypeKey, name AS Name, scope_node_id AS ScopeNodeId, apply_from AS ApplyFrom, apply_to AS ApplyTo, objection_from AS ObjectionFrom, objection_to AS ObjectionTo, orders_from AS OrdersFrom, effective_on AS EffectiveOn, total_seats AS TotalSeats, general_category AS GeneralCategory, overflow_to_general AS OverflowToGeneral, status AS Status";
+    public const string PStepCols = "id AS Id, type_key AS TypeKey, step_order AS StepOrder, name AS Name, action AS Action, authority AS Authority, role_codes AS RoleCodes, employee_ids AS EmployeeIds, anchor AS Anchor, scope_mode AS ScopeMode";
+    public const string RStepCols = "id AS Id, request_id AS RequestId, step_order AS StepOrder, name AS Name, action AS Action, authority AS Authority, role_codes AS RoleCodes, employee_ids AS EmployeeIds, anchor AS Anchor, scope_mode AS ScopeMode, decision AS Decision, acted_by AS ActedBy, acted_at AS ActedAt, remarks AS Remarks";
+    public const string WindowCols = "id AS Id, policy_id AS PolicyId, type_key AS TypeKey, name AS Name, scope_node_id AS ScopeNodeId, apply_from AS ApplyFrom, apply_to AS ApplyTo, objection_from AS ObjectionFrom, objection_to AS ObjectionTo, orders_from AS OrdersFrom, effective_on AS EffectiveOn, total_seats AS TotalSeats, general_category AS GeneralCategory, overflow_to_general AS OverflowToGeneral, status AS Status, form_id AS FormId";
     public const string ReqCols = @"id AS Id, request_no AS RequestNo, policy_id AS PolicyId, type_key AS TypeKey, category_key AS CategoryKey, employee_id AS EmployeeId, employee2_id AS Employee2Id,
         from_node_id AS FromNodeId, from_org_id AS FromOrgId, to_node_id AS ToNodeId, to_org_id AS ToOrgId, from_department_id AS FromDepartmentId, from_designation_id AS FromDesignationId,
         to_department_id AS ToDepartmentId, to_designation_id AS ToDesignationId, requested_date AS RequestedDate, reason AS Reason, status AS Status, current_step AS CurrentStep,
@@ -185,8 +207,13 @@ public static class TransferCore
         return new { id, code = Convert.ToString(row["employee_code"]), name };
     }
 
-    public static Task LogAsync(IDbConnection c, IDbTransaction? tx, long requestId, string action, long by, string? remarks) =>
-        c.ExecuteAsync("INSERT INTO tr_request_log (request_id, action, by_user, remarks) VALUES (@requestId,@action,@by,@remarks)", new { requestId, action, by, remarks }, tx);
+    // the action is a short code (the column is narrow); the details belong in the remarks
+    public static Task LogAsync(IDbConnection c, IDbTransaction? tx, long requestId, string action, long by, string? remarks)
+    {
+        if (action.Length > 20) action = action[..20];
+        if (remarks is { Length: > 250 }) remarks = remarks[..250];
+        return c.ExecuteAsync("INSERT INTO tr_request_log (request_id, action, by_user, remarks) VALUES (@requestId,@action,@by,@remarks)", new { requestId, action, by, remarks }, tx);
+    }
 
     public static async Task<Req> LoadReqAsync(IDbConnection c, long id, IDbTransaction? tx = null) =>
         await c.QueryFirstOrDefaultAsync<Req>($"SELECT {ReqCols} FROM tr_request WHERE id=@id", new { id }, tx) ?? throw new TrException("Transfer request not found.", 404);
@@ -194,52 +221,87 @@ public static class TransferCore
     public static async Task<List<StepRow>> LoadStepsAsync(IDbConnection c, long id, IDbTransaction? tx = null) =>
         (await c.QueryAsync<StepRow>($"SELECT {RStepCols} FROM tr_request_step WHERE request_id=@id ORDER BY step_order", new { id }, tx)).ToList();
 
-    // ---- who may do what (all anchored in the data-flow scope) ----
-    public static bool HasRole(Actor a, string? csv) => a.Role != null && InCsv(csv, a.Role);
+    // ---- who may do what ----
+    // Page and feature access comes from the database menu permissions (checked in the controllers).
+    // Below is workflow authority + visibility for the SELECTED account:
+    //  - employee login (EMPLOYEE role): only the requests about the employee (or raised by him); never the approval workflow
+    //  - management login (HR, Manager, ...): the requests inside its data flow, never the requests about its own person
+    public static bool HasRole(Actor a, string? csv) => a.ActsAsAnyRole || (a.Role != null && InCsv(csv, a.Role));
     public static bool IsNamed(Actor a, StepRow s) => s.Authority == "EMPLOYEE" && Csv(s.EmployeeIds).Contains(a.Id.ToString());
+    public static bool IsSubject(Actor a, Req r) => r.EmployeeId == a.Id || r.Employee2Id == a.Id;
+
+    // The step's "which nodes may act" setting, applied to the node the officer is checked against (the employee's present node
+    // or the destination). Position = the officer's own node (HomeNodeId) and the nodes below it in the data flow (Scope):
+    //   SELF_OR_HIGHER  the node is the officer's own node or below it   (the node itself and its higher / parent nodes may act)
+    //   SELF            the node is exactly the officer's own node
+    //   HIGHER          the node is below the officer's node, not the officer's own node   (only parent nodes)
+    //   ANY             no node restriction: any node that holds the role
+    public static bool NodeAllows(Actor a, string? mode, int node)
+    {
+        if (a.Scope.Unrestricted) return true;
+        return (mode ?? "SELF_OR_HIGHER") switch
+        {
+            "ANY" => true,
+            "SELF" => a.Scope.HomeNodeId == node,
+            "HIGHER" => a.Scope.Contains(node) && a.Scope.HomeNodeId != node,
+            _ => a.Scope.Contains(node)
+        };
+    }
 
     public static bool StepAuthorizes(Actor a, StepRow s, int from, int to)
     {
-        if (a.Super) return true;
+        if (a.IsEmployee) return false;
         if (s.Authority == "EMPLOYEE") return IsNamed(a, s);
         if (!HasRole(a, s.RoleCodes)) return false;
-        return s.Anchor switch { "FROM" => a.Scope.Contains(from), "TO" => a.Scope.Contains(to), _ => a.Scope.Contains(from) || a.Scope.Contains(to) };
+        return s.Anchor switch { "FROM" => NodeAllows(a, s.ScopeMode, from), "TO" => NodeAllows(a, s.ScopeMode, to), _ => NodeAllows(a, s.ScopeMode, from) || NodeAllows(a, s.ScopeMode, to) };
     }
 
     public static bool CanDecide(Actor a, Req r, StepRow step, List<StepRow> steps)
     {
         if (r.Status != "PENDING" || r.ConsentStatus == "PENDING" || step.Decision != null) return false;
         if (!StepAuthorizes(a, step, r.FromNodeId, r.ToNodeId)) return false;
-        if (a.Super) return true;
         // maker-checker: not your own transfer, and nobody acts on two steps of one request
         return r.EmployeeId != a.Id && r.Employee2Id != a.Id && r.CreatedBy != a.Id && !steps.Any(s => s.ActedBy == a.Id);
     }
 
     public static bool CanPost(Actor a, Req r, List<StepRow> steps, string action)
     {
-        if (a.Super) return true;
-        if (steps.Count == 0) return false;
+        if (a.IsEmployee || steps.Count == 0) return false;
         if (action == "order") return StepAuthorizes(a, steps.OrderBy(s => s.StepOrder).Last(), r.FromNodeId, r.ToNodeId);
         var node = action == "relieve" ? r.FromNodeId : r.ToNodeId;
-        return steps.Any(s => s.Authority == "EMPLOYEE" ? IsNamed(a, s) : HasRole(a, s.RoleCodes) && a.Scope.Contains(node));
+        return steps.Any(s => s.Authority == "EMPLOYEE" ? IsNamed(a, s) : HasRole(a, s.RoleCodes) && NodeAllows(a, s.ScopeMode, node));
     }
 
-    // strictly data-flow based: the requester, the employees involved, named authorities, and users whose scope covers the from or to node
-    public static bool CanView(Actor a, Req r, List<StepRow> steps) =>
-        a.Super || r.CreatedBy == a.Id || r.EmployeeId == a.Id || r.Employee2Id == a.Id
-        || a.Scope.Contains(r.FromNodeId) || a.Scope.Contains(r.ToNodeId) || steps.Any(s => IsNamed(a, s));
+    public static bool CanView(Actor a, Req r, List<StepRow> steps)
+    {
+        if (a.IsEmployee) return IsSubject(a, r) || r.CreatedBy == a.Id;
+        if (IsSubject(a, r)) return false;   // seen from the employee login instead
+        return r.CreatedBy == a.Id || a.Scope.Contains(r.FromNodeId) || a.Scope.Contains(r.ToNodeId) || steps.Any(s => IsNamed(a, s))
+            || steps.Any(s => s.Authority == "ROLE" && s.ScopeMode == "ANY" && HasRole(a, s.RoleCodes));
+    }
 
     public static string VisibleClause(Actor a, string r = "r")
     {
-        if (a.Super) return "1=1";
-        return $"({r}.created_by={a.Id} OR {r}.employee_id={a.Id} OR {r}.employee2_id={a.Id} OR {DataScope.Clause(a.Scope, r + ".from_node_id")} OR {DataScope.Clause(a.Scope, r + ".to_node_id")}"
-             + $" OR EXISTS(SELECT 1 FROM tr_request_step vs WHERE vs.request_id={r}.id AND vs.authority='EMPLOYEE' AND FIND_IN_SET({a.Id}, vs.employee_ids) > 0))";
+        if (a.IsEmployee) return $"({r}.employee_id={a.Id} OR {r}.employee2_id={a.Id} OR {r}.created_by={a.Id})";
+        return $"({r}.employee_id<>{a.Id} AND ({r}.employee2_id IS NULL OR {r}.employee2_id<>{a.Id}) AND ({r}.created_by={a.Id} OR {DataScope.Clause(a.Scope, r + ".from_node_id")} OR {DataScope.Clause(a.Scope, r + ".to_node_id")}"
+             + $" OR EXISTS(SELECT 1 FROM tr_request_step vs WHERE vs.request_id={r}.id AND vs.authority='EMPLOYEE' AND FIND_IN_SET({a.Id}, vs.employee_ids) > 0)"
+             + AnyNodeClause(a, r) + "))";
+    }
+
+    // steps open to ANY node: everyone holding the step's role sees the request, wherever they sit in the data flow
+    private static string AnyNodeClause(Actor a, string r)
+    {
+        var roleOk = a.ActsAsAnyRole ? "1=1"
+            : a.Role != null && Regex.IsMatch(a.Role, "^[A-Za-z0-9_]+$") ? $"FIND_IN_SET('{a.Role}', vs2.role_codes) > 0" : "1=0";
+        return $" OR EXISTS(SELECT 1 FROM tr_request_step vs2 WHERE vs2.request_id={r}.id AND vs2.authority='ROLE' AND vs2.scope_mode='ANY' AND {roleOk})";
     }
 
     // requests waiting for this user: a decision, an order, a relieving or a joining
     public static async Task<List<long>> InboxIdsAsync(IDbConnection c, Actor me)
     {
-        var reqs = (await c.QueryAsync<Req>($"SELECT {ReqCols} FROM tr_request WHERE status IN ('PENDING','APPROVED','ORDERED','RELIEVED') AND {VisibleClause(me)}")).ToList();
+        if (me.IsEmployee) return new List<long>();   // an employee login has no approval inbox
+        // VisibleClause refers to the table as "r", so the table must carry that alias here too
+        var reqs = (await c.QueryAsync<Req>($"SELECT {ReqCols} FROM tr_request r WHERE r.status IN ('PENDING','APPROVED','ORDERED','RELIEVED') AND {VisibleClause(me)}")).ToList();
         if (reqs.Count == 0) return new List<long>();
 
         var ids = reqs.Select(r => r.Id).ToList();
@@ -252,7 +314,7 @@ public static class TransferCore
             var ok = r.Status switch
             {
                 "PENDING" => st.FirstOrDefault(s => s.StepOrder == r.CurrentStep) is { } cur && CanDecide(me, r, cur, st),
-                "APPROVED" => (r.WindowId == null || true) && CanPost(me, r, st, "order"),
+                "APPROVED" => CanPost(me, r, st, "order"),
                 "ORDERED" => CanPost(me, r, st, "relieve"),
                 "RELIEVED" => CanPost(me, r, st, "join"),
                 _ => false
@@ -284,11 +346,26 @@ public static class TransferCore
     {
         if (s.Authority == "EMPLOYEE") return Csv(s.EmployeeIds).Select(x => long.TryParse(x, out var v) ? v : 0).Where(x => x > 0).ToList();
 
-        var nodes = new HashSet<int>();
-        if (s.Anchor != "TO") nodes.UnionWith(await FlowAncestorsAsync(c, from, tx));
-        if (s.Anchor != "FROM") nodes.UnionWith(await FlowAncestorsAsync(c, to, tx));
         var roles = Csv(s.RoleCodes);
-        if (nodes.Count == 0 || roles.Length == 0) return new List<long>();
+        if (roles.Length == 0) return new List<long>();
+
+        // ANY: other nodes may act too, so everyone holding the role is told
+        if (s.ScopeMode == "ANY")
+            return (await c.QueryAsync<long>(@"SELECT DISTINCT ua.employee_id FROM user_accounts ua JOIN roles r ON r.id = ua.role_id
+                WHERE ua.is_active = 1 AND r.role_code IN @roles", new { roles }, tx)).ToList();
+
+        var nodes = new HashSet<int>();
+        var anchored = new List<int>();
+        if (s.Anchor != "TO") anchored.Add(from);
+        if (s.Anchor != "FROM") anchored.Add(to);
+        foreach (var n in anchored)
+        {
+            var up = await FlowAncestorsAsync(c, n, tx);   // the node and every higher node in the data flow
+            if (s.ScopeMode == "SELF") nodes.Add(n);
+            else if (s.ScopeMode == "HIGHER") nodes.UnionWith(up.Where(x => x != n));
+            else nodes.UnionWith(up);
+        }
+        if (nodes.Count == 0) return new List<long>();
 
         return (await c.QueryAsync<long>(@"SELECT DISTINCT ua.employee_id FROM user_accounts ua JOIN roles r ON r.id = ua.role_id
             JOIN master_employee_organization_mapping m ON m.employee_id = ua.employee_id AND m.is_current = 1
@@ -444,7 +521,7 @@ public static class TransferCore
         return value;
     }
 
-    public static async Task<Prep> PrepareAsync(IDbConnection c, Actor me, SubmitBody b, bool canRaiseOthers)
+    public static async Task<Prep> PrepareAsync(IDbConnection c, Actor me, SubmitBody b, bool canRaiseOthers, bool strictFiles = true)
     {
         var policy = await c.QueryFirstOrDefaultAsync<PolicyRow>($"SELECT {PolicyCols} FROM tr_policy WHERE status='ACTIVE' ORDER BY id DESC LIMIT 1")
             ?? throw new TrException("No transfer policy is active. An administrator must finalize one first.", 409);
@@ -452,11 +529,20 @@ public static class TransferCore
         var type = await c.QueryFirstOrDefaultAsync<TypeRow>($"SELECT {TypeCols} FROM tr_type WHERE policy_id=@pid AND type_key=@k AND is_enabled=1", new { pid = policy.Id, k = typeKey })
             ?? throw new TrException("Choose a valid transfer type.");
 
+        // The selected account decides the mode: the EMPLOYEE login applies only for the logged-in employee;
+        // a management login (HR, Manager, ...) with Add on the Apply-Transfer menu raises for employees inside its data flow;
+        // any other login cannot raise (switch to the Employee account).
+        if (canRaiseOthers && me.IsEmployee) throw new TrException("An employee login can only apply for himself.", 403);
+        if (!canRaiseOthers && !me.IsEmployee) throw new TrException("This login cannot raise transfer requests. Switch to your Employee account to apply for yourself.", 403);
+        if (canRaiseOthers ? type.InitiatedBy == "EMPLOYEE" : type.InitiatedBy == "MANAGEMENT")
+            throw new TrException("This transfer type cannot be raised from your login.", 403);
+
         var forOther = b.EmployeeId != me.Id;
         if (forOther && !canRaiseOthers) throw new TrException("You can only raise a transfer request for yourself.", 403);
-        if (!forOther && type.InitiatedBy == "MANAGEMENT") throw new TrException("This transfer type can only be started by management.", 403);
+        if (!forOther && type.InitiatedBy == "MANAGEMENT") throw new TrException("This transfer type can only be started by management for another employee.", 403);
 
         var from = await CurrentMappingAsync(c, b.EmployeeId) ?? throw new TrException("The employee has no current organization assignment.", 409);
+        // node-based data flow: a management login may only act for employees at its own node or below it; never parents or other branches
         if (forOther && !me.Scope.Contains(from.NodeId)) throw new TrException("You do not have access to this employee.", 403);
 
         CatRow? cat = null;
@@ -472,6 +558,7 @@ public static class TransferCore
             partner = b.PartnerId ?? throw new TrException("Choose the employee to exchange with.");
             if (partner == b.EmployeeId) throw new TrException("Choose a different employee to exchange with.");
             toNode = (await CurrentMappingAsync(c, partner.Value) ?? throw new TrException("The other employee has no current organization assignment.", 409)).NodeId;
+            if (forOther && !me.Scope.Contains(toNode)) throw new TrException("You do not have access to the employee to exchange with.", 403);
         }
         else toNode = b.ToNodeId > 0 ? b.ToNodeId : from.NodeId;
 
@@ -485,8 +572,8 @@ public static class TransferCore
         var cur = await c.QueryFirstOrDefaultAsync("SELECT department_id, designation_id FROM employee_master WHERE employee_id=@e", new { e = b.EmployeeId }) as IDictionary<string, object>;
         int? curDept = cur == null || cur["department_id"] is null or DBNull ? null : Convert.ToInt32(cur["department_id"]);
         int? curDesig = cur == null || cur["designation_id"] is null or DBNull ? null : Convert.ToInt32(cur["designation_id"]);
-        if (toDept == curDept) toDept = null;
-        if (toDesig == curDesig) toDesig = null;
+        if (toDept != null && toDept == curDept) throw new TrException("The employee already has this department. Choose a different one.");
+        if (toDesig != null && toDesig == curDesig) throw new TrException("The employee already has this designation. Choose a different one.");
         if (toNode == from.NodeId && toDept == null && toDesig == null) throw new TrException("Nothing would change: the employee is already at this node.");
 
         // window
@@ -508,6 +595,17 @@ public static class TransferCore
             if (open != null) throw new TrException($"{(e == b.EmployeeId ? "This employee" : "The other employee")} already has an open transfer request (#{open}).", 409);
         }
 
+        // dynamic request form: the reason category's form wins, then the window's form, then the transfer type's form
+        FormSchema? form = null;
+        var answers = new Dictionary<string, object?>();
+        var formErrors = new List<FormError>();
+        var formId = cat?.FormId ?? win?.FormId ?? type.FormId;   // reason category form > window form > transfer type form
+        if (formId != null)
+        {
+            form = await TransferForms.LoadSchemaAsync(c, formId.Value);
+            if (form != null) (answers, formErrors) = TransferForms.Validate(form, b.Answers, strictFiles);
+        }
+
         var checks = await EvaluateAsync(c, policy.Id, b.EmployeeId, type.TypeKey, cat?.CategoryKey, from.EffectiveFrom, partner, 1);
         if (partner != null)
         {
@@ -520,7 +618,7 @@ public static class TransferCore
         return new Prep
         {
             Policy = policy, Type = type, Category = cat, From = from, ToNodeId = toNode, ToOrgId = toOrg, FromDepartmentId = curDept, FromDesignationId = curDesig,
-            ToDepartmentId = toDept, ToDesignationId = toDesig, PartnerId = partner, Window = win, Checks = checks,
+            ToDepartmentId = toDept, ToDesignationId = toDesig, PartnerId = partner, Window = win, Checks = checks, Form = form, Answers = answers, FormErrors = formErrors,
             Steps = (await c.QueryAsync<StepRow>($"SELECT {PStepCols} FROM tr_step WHERE policy_id=@pid AND type_key=@k ORDER BY step_order", new { pid = policy.Id, k = type.TypeKey })).ToList()
         };
     }

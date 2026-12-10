@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("HrmsBackend")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+bbbc9453d85b46ce7f472d4c610ef4ad9d5699bb")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+1db572fdb64191cafcbd398fc6dbad8f0b6bc7f5")]
 [assembly: System.Reflection.AssemblyProductAttribute("HrmsBackend")]
 [assembly: System.Reflection.AssemblyTitleAttribute("HrmsBackend")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
